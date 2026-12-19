@@ -1,0 +1,19 @@
+# Copyright 2026 Google LLC
+# Licensed under the Apache License, Version 2.0 (see LICENSE)
+
+name: ple-engineer-harness
+model_api: google-cloud/gemini-4-argon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  PLANNER_EFFORT: "medium"
+  WORKER_EFFORT: "high"
+  VERIFIER_EFFORT: "high"
+  COMPACT_AT_TOKENS: "120000"
+  MAX_OUTPUT_TOKENS: "32000"
+  MAX_FIX_ROUNDS: "2"
+  KEEP_RECENT_RESULTS: "12"
+  DIRECT_MCP_CHARS: "40000"
+  LOG_LEVEL: "info"

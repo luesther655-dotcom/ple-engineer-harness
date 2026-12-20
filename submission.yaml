@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0 (see LICENSE)
 
 name: ple-engineer-harness
-model_api: google-cloud/gemini-4-carbon
+model_api: google-cloud/gemini-3.8-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt

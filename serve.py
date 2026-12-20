@@ -68,6 +68,7 @@ WORKER_EFFORT = os.environ.get("WORKER_EFFORT") or DEFAULT_HIGH
 VERIFIER_EFFORT = os.environ.get("VERIFIER_EFFORT") or DEFAULT_HIGH
 
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+MODEL_TIMEOUT_SEC = float(os.environ.get("MODEL_TIMEOUT_SEC", "300"))
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "120000"))
 KEEP_RECENT_RESULTS = int(os.environ.get("KEEP_RECENT_RESULTS", "12"))
 DIRECT_MCP_CHARS = int(os.environ.get("DIRECT_MCP_CHARS", "40000"))
@@ -131,7 +132,7 @@ def create_client() -> openai.AsyncOpenAI:
         base_url=base_url,
         api_key=api_key,
         max_retries=2,
-        timeout=1800,
+        timeout=MODEL_TIMEOUT_SEC,
     )
 
 

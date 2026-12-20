@@ -199,6 +199,17 @@ class TestHelpers(unittest.TestCase):
         self.assertLess(len(msgs[1]["content"]), 400)
         self.assertEqual(len(msgs[-1]["content"]), 2000)
 
+    def test_rate_limit_detection_and_backoff(self):
+        self.assertTrue(serve.is_rate_limit_error(RuntimeError("Error code: 429 RESOURCE_EXHAUSTED")))
+        self.assertTrue(serve.is_rate_limit_error(RuntimeError("Rate limit exceeded")))
+        self.assertFalse(serve.is_rate_limit_error(RuntimeError("connection reset by peer")))
+        w0 = serve.compute_retry_wait(0, rate_limited=True, jitter=False)
+        w3 = serve.compute_retry_wait(3, rate_limited=True, jitter=False)
+        w20 = serve.compute_retry_wait(20, rate_limited=True, jitter=False)
+        self.assertEqual(w0, 10.0)
+        self.assertGreater(w3, w0)
+        self.assertEqual(w20, serve.RATE_LIMIT_MAX_SEC)
+
 
 class TestEndToEndFlow(unittest.IsolatedAsyncioTestCase):
     async def test_full_plan_work_verify_pass_with_thought_signature(self):

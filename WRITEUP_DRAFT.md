@@ -2,7 +2,7 @@
 
 **Repository:** `<TODO: https://github.com/<your-username>/ple-engineer-harness>`  
 **Commit SHA (40-char):** `<TODO: output of git rev-parse HEAD after committing artifacts/>`  
-**Declared Model:** `google-cloud/gemini-4-argon`  
+**Declared Model:** `google-cloud/gemini-4-carbon`  
 **License:** Apache 2.0
 
 ---

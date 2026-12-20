@@ -44,6 +44,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import re
 from typing import Any
 
@@ -82,6 +83,11 @@ CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
 WRAP_UP_SEC = 240
 RETRY_WAITS = (5, 15, 30, 60, 120)
+RATE_LIMIT_BASE_SEC = 10.0
+RATE_LIMIT_MAX_SEC = 180.0
+RATE_LIMIT_RESERVE_SEC = 300.0
+MAX_TRANSIENT_RETRIES = 12
+RATE_LIMIT_RE = re.compile(r"\b429\b|resource[_\s-]?exhausted|rate[_\s-]?limit|too many requests", re.I)
 
 CACHE_MARKER = {"type": "ephemeral"}
 
@@ -556,6 +562,25 @@ async def execute_tool(
         return f"ERROR: unexpected tool failure: {exc}"
 
 
+def is_rate_limit_error(exc: BaseException) -> bool:
+    """Returns True when an exception indicates HTTP 429 / quota exhaustion."""
+    if getattr(exc, "status_code", None) == 429:
+        return True
+    return bool(RATE_LIMIT_RE.search(str(exc)))
+
+
+def compute_retry_wait(attempt: int, rate_limited: bool, jitter: bool = True) -> float:
+    """Computes exponential backoff with optional jitter for retries."""
+    if rate_limited:
+        base = min(RATE_LIMIT_BASE_SEC * (1.8 ** min(attempt, 8)), RATE_LIMIT_MAX_SEC)
+    else:
+        idx = min(attempt, len(RETRY_WAITS) - 1)
+        base = float(RETRY_WAITS[idx])
+    if jitter:
+        return round(base * random.uniform(0.8, 1.2), 1)
+    return base
+
+
 # ---------------------------------------------------------------------------
 # Streaming model call with retry, partial-turn discard, and extra_content
 # ---------------------------------------------------------------------------
@@ -571,8 +596,10 @@ async def call_model(
     use_effort = clamp_effort(effort)
     send_effort = use_effort is not None
     send_stream_opts = True
+    transient_attempts = 0
+    rate_limit_attempts = 0
 
-    for attempt in range(len(RETRY_WAITS) + 1):
+    while True:
         compact_if_needed(messages, tools)
         kwargs: dict[str, Any] = {
             "model": MODEL,
@@ -679,13 +706,34 @@ async def call_model(
                 continue
             raise
         except Exception as exc:
-            if attempt >= len(RETRY_WAITS):
-                raise
-            wait = RETRY_WAITS[attempt]
-            await session.log(f"Model call error ({attempt + 1}): {exc}; retrying in {wait}s")
-            await asyncio.sleep(wait)
+            rate_limited = is_rate_limit_error(exc)
+            left = session.time_left()
+            if rate_limited:
+                # Deadline-aware retry for 429 / RESOURCE_EXHAUSTED on long tasks.
+                if left is not None and left <= RATE_LIMIT_RESERVE_SEC:
+                    await session.log(
+                        f"Rate limited ({rate_limit_attempts + 1}) with only {left:.0f}s left; stopping retries."
+                    )
+                    raise
+                wait = compute_retry_wait(rate_limit_attempts, rate_limited=True)
+                rate_limit_attempts += 1
+                left_str = f"{left:.0f}s" if left is not None else "untimed"
+                await session.log(
+                    f"Model rate-limited (429 #{rate_limit_attempts}, time_left={left_str}); "
+                    f"retrying in {wait:.1f}s"
+                )
+                await asyncio.sleep(wait)
+                continue
 
-    raise RuntimeError("Unreachable retry loop exit")
+            if transient_attempts >= MAX_TRANSIENT_RETRIES:
+                raise
+            wait = compute_retry_wait(transient_attempts, rate_limited=False)
+            transient_attempts += 1
+            await session.log(
+                f"Model call error ({transient_attempts}/{MAX_TRANSIENT_RETRIES}): "
+                f"{exc}; retrying in {wait:.1f}s"
+            )
+            await asyncio.sleep(wait)
 
 
 # ---------------------------------------------------------------------------

@@ -156,10 +156,11 @@ WORKER_PROMPT = """You are an expert physical engineer executing a real-world en
 Follow these strict engineering principles:
 1. **Hard Constraints First**: PLE scoring penalizes any single violated hard constraint (`G=0` caps score at 0.4). Satisfy every code, safety, geometry, and feasibility constraint BEFORE optimizing cost/objective.
 2. **Code-Driven Precision**: Always compute numbers, load paths, hydraulics, circuits, costs, and geometry checks in Python/scripts—never by hand. Cross-check units, sign conventions, and rounding.
-3. **Verify Source Documents**: Use the Engineering Contract as a guide, but verify every number directly against the project files and MCP tools; update the contract if source files say otherwise.
-4. **Exact Deliverable Paths & Formats**: Write each deliverable exactly where the task specifies. Use clean, auditable formats (`.md`, `.csv`, `.json`, `.xlsx`, `.docx`, `.pdf`, `.ifc` as asked) with no formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`).
-5. **Self-Check Before Finishing**: Re-open every deliverable from disk and verify it matches the task prompt.
-6. **Final Message**: When done, reply WITHOUT calling a tool: list every deliverable path, key calculated results, constraint pass/fail status, and design basis.
+3. **Write Early, Refine Iteratively**: Save your solver scripts, tables, and a valid first-pass package of ALL requested deliverables to their exact output paths as soon as the baseline calculation works, then verify and optimize them in place. Do not keep all calculations in memory until the very end.
+4. **Verify Source Documents**: Use the Engineering Contract as a guide, but verify every number directly against the project files and MCP tools; update the contract if source files say otherwise.
+5. **Exact Deliverable Paths & Formats**: Write each deliverable exactly where the task specifies. Use clean, auditable formats (`.md`, `.csv`, `.json`, `.xlsx`, `.docx`, `.pdf`, `.ifc`, `.zip` as asked) with no formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`).
+6. **Self-Check Before Finishing**: Re-open every deliverable from disk and verify it matches the task prompt.
+7. **Final Message**: When done, reply WITHOUT calling a tool: list every deliverable path, key calculated results, constraint pass/fail status, and design basis.
 
 Never attempt external network calls or read files outside the task workspace."""
 
@@ -708,6 +709,7 @@ async def call_model(
             raise
         except Exception as exc:
             rate_limited = is_rate_limit_error(exc)
+            is_timeout = isinstance(exc, (openai.APITimeoutError, TimeoutError, asyncio.TimeoutError))
             left = session.time_left()
             if rate_limited:
                 # Deadline-aware retry for 429 / RESOURCE_EXHAUSTED on long tasks.
@@ -725,6 +727,14 @@ async def call_model(
                 )
                 await asyncio.sleep(wait)
                 continue
+
+            if is_timeout:
+                # Compact old tool outputs after repeated timeouts to reduce latency.
+                if transient_attempts >= 2:
+                    compact_if_needed(messages, tools, force=True)
+                if left is not None and left <= RATE_LIMIT_RESERVE_SEC:
+                    await session.log(f"Timeout with only {left:.0f}s left; stopping retries.")
+                    raise
 
             if transient_attempts >= MAX_TRANSIENT_RETRIES:
                 raise

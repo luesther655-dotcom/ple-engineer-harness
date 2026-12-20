@@ -276,12 +276,15 @@ class TestEndToEndFlow(unittest.IsolatedAsyncioTestCase):
 
         fake_client = FakeClient(responses)
         orig_create = serve.create_client
+        orig_stream = serve.USE_STREAM
         serve.create_client = lambda: fake_client
+        serve.USE_STREAM = True
         try:
             session = FakeSession()
             result = await serve.solve(session)
         finally:
             serve.create_client = orig_create
+            serve.USE_STREAM = orig_stream
 
         self.assertEqual(session.files["/app/result.txt"], b"answer=4\n")
         self.assertIn("/app/result.txt", result)

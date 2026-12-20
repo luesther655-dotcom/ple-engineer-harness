@@ -68,8 +68,9 @@ WORKER_EFFORT = os.environ.get("WORKER_EFFORT") or DEFAULT_HIGH
 VERIFIER_EFFORT = os.environ.get("VERIFIER_EFFORT") or DEFAULT_HIGH
 
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
-MODEL_TIMEOUT_SEC = float(os.environ.get("MODEL_TIMEOUT_SEC", "300"))
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "120000"))
+MODEL_TIMEOUT_SEC = float(os.environ.get("MODEL_TIMEOUT_SEC", "600"))
+USE_STREAM = os.environ.get("USE_STREAM", "false").lower() in ("1", "true", "yes")
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "60000"))
 KEEP_RECENT_RESULTS = int(os.environ.get("KEEP_RECENT_RESULTS", "12"))
 DIRECT_MCP_CHARS = int(os.environ.get("DIRECT_MCP_CHARS", "40000"))
 MAX_TOOLS = 128
@@ -156,7 +157,7 @@ WORKER_PROMPT = """You are an expert physical engineer executing a real-world en
 Follow these strict engineering principles:
 1. **Hard Constraints First**: PLE scoring penalizes any single violated hard constraint (`G=0` caps score at 0.4). Satisfy every code, safety, geometry, and feasibility constraint BEFORE optimizing cost/objective.
 2. **Code-Driven Precision**: Always compute numbers, load paths, hydraulics, circuits, costs, and geometry checks in Python/scripts—never by hand. Cross-check units, sign conventions, and rounding.
-3. **Write Early, Refine Iteratively**: Save your solver scripts, tables, and a valid first-pass package of ALL requested deliverables to their exact output paths as soon as the baseline calculation works, then verify and optimize them in place. Do not keep all calculations in memory until the very end.
+3. **Write Early, Modular Scripts**: Keep individual tool calls compact (<200 lines each) by splitting code into small modular scripts (e.g. `model.py`, `solve.py`, `export.py`). Save a valid first-pass package of ALL requested deliverables to their exact output paths as soon as the baseline calculation works, then verify and optimize them in place. Do not keep all calculations in memory until the very end.
 4. **Verify Source Documents**: Use the Engineering Contract as a guide, but verify every number directly against the project files and MCP tools; update the contract if source files say otherwise.
 5. **Exact Deliverable Paths & Formats**: Write each deliverable exactly where the task specifies. Use clean, auditable formats (`.md`, `.csv`, `.json`, `.xlsx`, `.docx`, `.pdf`, `.ifc`, `.zip` as asked) with no formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`).
 6. **Self-Check Before Finishing**: Re-open every deliverable from disk and verify it matches the task prompt.
@@ -607,17 +608,56 @@ async def call_model(
             "model": MODEL,
             "messages": mark_cache_breakpoints(messages),
             "max_tokens": MAX_OUTPUT_TOKENS,
-            "stream": True,
+            "stream": USE_STREAM,
         }
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
         if send_effort and use_effort:
             kwargs["reasoning_effort"] = use_effort
-        if send_stream_opts:
+        if USE_STREAM and send_stream_opts:
             kwargs["stream_options"] = {"include_usage": True}
 
         try:
+            if not USE_STREAM:
+                resp = await client.chat.completions.create(**kwargs)
+                if getattr(resp, "usage", None):
+                    u = resp.usage
+                    cached = 0
+                    details = getattr(u, "prompt_tokens_details", None)
+                    if details is not None:
+                        cached = getattr(details, "cached_tokens", 0) or 0
+                    await session.usage(
+                        MODEL,
+                        int(getattr(u, "prompt_tokens", 0) or 0),
+                        int(getattr(u, "completion_tokens", 0) or 0),
+                        int(cached),
+                    )
+                choice = resp.choices[0]
+                m = choice.message
+                msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": m.content or "",
+                }
+                if getattr(m, "tool_calls", None):
+                    out_tcs = []
+                    for tc in m.tool_calls:
+                        entry = {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }
+                        raw_tc = tc.model_dump(exclude_none=True) if hasattr(tc, "model_dump") else {}
+                        for k, v in raw_tc.items():
+                            if k not in CALL_FIELDS:
+                                entry[k] = v
+                        out_tcs.append(entry)
+                    msg["tool_calls"] = out_tcs
+                return msg
+
             stream = await client.chat.completions.create(**kwargs)
             content_parts: list[str] = []
             tool_calls_acc: dict[int, dict[str, Any]] = {}

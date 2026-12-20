@@ -131,7 +131,7 @@ def create_client() -> openai.AsyncOpenAI:
     return openai.AsyncOpenAI(
         base_url=base_url,
         api_key=api_key,
-        max_retries=2,
+        max_retries=0,
         timeout=MODEL_TIMEOUT_SEC,
     )
 
@@ -729,9 +729,14 @@ async def call_model(
                 continue
 
             if is_timeout:
-                # Compact old tool outputs after repeated timeouts to reduce latency.
-                if transient_attempts >= 2:
-                    compact_if_needed(messages, tools, force=True)
+                # Compact context and step down reasoning effort on repeated timeouts.
+                compact_if_needed(messages, tools, force=True)
+                if use_effort == "high":
+                    use_effort = "medium"
+                    await session.log("Timeout recovery: stepping down reasoning_effort to 'medium'.")
+                elif use_effort == "medium" and transient_attempts >= 1:
+                    use_effort = "low"
+                    await session.log("Timeout recovery: stepping down reasoning_effort to 'low'.")
                 if left is not None and left <= RATE_LIMIT_RESERVE_SEC:
                     await session.log(f"Timeout with only {left:.0f}s left; stopping retries.")
                     raise

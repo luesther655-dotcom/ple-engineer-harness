@@ -8,13 +8,13 @@ install: >-
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  PLANNER_EFFORT: "medium"
-  WORKER_EFFORT: "high"
-  VERIFIER_EFFORT: "high"
-  COMPACT_AT_TOKENS: "120000"
-  MAX_OUTPUT_TOKENS: "32000"
-  MODEL_TIMEOUT_SEC: "600"
+  PLANNER_EFFORT: "low"
+  WORKER_EFFORT: "medium"
+  VERIFIER_EFFORT: "medium"
+  COMPACT_AT_TOKENS: "60000"
+  MAX_OUTPUT_TOKENS: "16384"
+  MODEL_TIMEOUT_SEC: "180"
   MAX_FIX_ROUNDS: "2"
-  KEEP_RECENT_RESULTS: "12"
+  KEEP_RECENT_RESULTS: "8"
   DIRECT_MCP_CHARS: "40000"
   LOG_LEVEL: "info"

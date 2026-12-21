@@ -70,11 +70,12 @@ VERIFIER_EFFORT = os.environ.get("VERIFIER_EFFORT") or DEFAULT_HIGH
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 MODEL_TIMEOUT_SEC = float(os.environ.get("MODEL_TIMEOUT_SEC", "600"))
 USE_STREAM = os.environ.get("USE_STREAM", "false").lower() in ("1", "true", "yes")
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "60000"))
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "120000"))
+MAX_REQUEST_BYTES = int(os.environ.get("MAX_REQUEST_BYTES", "0"))
 KEEP_RECENT_RESULTS = int(os.environ.get("KEEP_RECENT_RESULTS", "12"))
 DIRECT_MCP_CHARS = int(os.environ.get("DIRECT_MCP_CHARS", "40000"))
 MAX_TOOLS = 128
-RESULT_CHARS = 24_000
+RESULT_CHARS = int(os.environ.get("RESULT_CHARS", "24000"))
 UNREAD_KEEP = 800
 CUT_KEEP = 1_000
 MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "2"))
@@ -341,17 +342,66 @@ def compact_if_needed(
     tools: list[dict[str, Any]] | None = None,
     force: bool = False,
 ) -> bool:
-    """Compacts old tool outputs before exceeding COMPACT_AT_TOKENS."""
+    """Compacts old tool outputs and, if MAX_REQUEST_BYTES is set, enforces a byte cap."""
     est = estimate_tokens(messages, tools)
-    if not force and est < COMPACT_AT_TOKENS:
+    changed = False
+    if force or est >= COMPACT_AT_TOKENS:
+        saved = prune_old_tool_outputs(
+            messages,
+            keep_recent=4 if force else KEEP_RECENT_RESULTS,
+            keep_chars=CUT_KEEP if force else UNREAD_KEEP,
+        )
+        if saved == 0 and force:
+            prune_old_tool_outputs(messages, keep_recent=1, keep_chars=400)
+        changed = True
+
+    if MAX_REQUEST_BYTES > 0:
+        if enforce_max_request_bytes(messages, tools, MAX_REQUEST_BYTES):
+            changed = True
+    return changed
+
+
+def _payload_bytes(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> int:
+    return len(json.dumps({"messages": messages, "tools": tools or []}, ensure_ascii=False).encode("utf-8"))
+
+
+def enforce_max_request_bytes(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    max_bytes: int,
+) -> bool:
+    """Progressively trims old tool results, then drops oldest complete turns to fit max_bytes."""
+    if _payload_bytes(messages, tools) <= max_bytes:
         return False
-    saved = prune_old_tool_outputs(
-        messages,
-        keep_recent=4 if force else KEEP_RECENT_RESULTS,
-        keep_chars=CUT_KEEP if force else UNREAD_KEEP,
-    )
-    if saved == 0 and force:
-        prune_old_tool_outputs(messages, keep_recent=1, keep_chars=400)
+
+    # Pass 1: tighten old tool outputs progressively.
+    for keep_recent, keep_chars in ((4, 800), (2, 400), (1, 250)):
+        prune_old_tool_outputs(messages, keep_recent=keep_recent, keep_chars=keep_chars)
+        if _payload_bytes(messages, tools) <= max_bytes:
+            return True
+
+    # Pass 2: drop oldest complete assistant+tool turn groups after system+initial user.
+    while _payload_bytes(messages, tools) > max_bytes and len(messages) > 4:
+        # Keep index 0 (system) and 1 (initial user task/contract).
+        idx = 2
+        msg = messages[idx]
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            end = idx + 1
+            while end < len(messages) and messages[end].get("role") == "tool":
+                end += 1
+            if end < len(messages):
+                del messages[idx:end]
+                continue
+        if len(messages) > 3:
+            del messages[idx]
+        else:
+            break
+
+    # Pass 3: truncate very large initial user text if still over budget.
+    if _payload_bytes(messages, tools) > max_bytes and len(messages) > 1:
+        c = messages[1].get("content")
+        if isinstance(c, str) and len(c) > 2000:
+            messages[1] = {**messages[1], "content": clip(c, 2000)}
     return True
 
 

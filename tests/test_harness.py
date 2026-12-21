@@ -210,6 +210,20 @@ class TestHelpers(unittest.TestCase):
         self.assertGreater(w3, w0)
         self.assertEqual(w20, serve.RATE_LIMIT_MAX_SEC)
 
+    def test_enforce_max_request_bytes_drops_paired_turns(self):
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}]
+        for i in range(12):
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "X" * 8000})
+        changed = serve.enforce_max_request_bytes(msgs, None, max_bytes=20000)
+        self.assertTrue(changed)
+        self.assertLessEqual(serve._payload_bytes(msgs, None), 20000)
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertEqual(msgs[1]["role"], "user")
+        # Ensure no orphaned tool message directly after user
+        if len(msgs) > 2:
+            self.assertNotEqual(msgs[2]["role"], "tool")
+
 
 class TestEndToEndFlow(unittest.IsolatedAsyncioTestCase):
     async def test_full_plan_work_verify_pass_with_thought_signature(self):

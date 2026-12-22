@@ -167,7 +167,17 @@ def lines(path):
                     e.dxf.name + " " + " ".join(f"{a.dxf.tag}={a.dxf.text}" for a in e.attribs)
                     if e.dxftype() == "INSERT" else e.dxf.text)
                 yield f"{e.dxf.layer} ({point.x:g},{point.y:g}) {text}"
-    elif ext in (".txt", ".md", ".csv", ".tsv", ".json"):
+    elif ext==".eml":
+        from email.parser import BytesParser
+        from email.policy import default
+        msg=BytesParser(policy=default).parsebytes(path.read_bytes())
+        for field in ('Subject','From','To','Cc','Date'):
+            if msg.get(field):
+                yield f"{field}: {msg[field]}"
+        body=msg.get_body(preferencelist=('plain','html'))
+        if body:
+            yield from body.get_content().splitlines()
+    elif ext in (".txt", ".md", ".csv", ".tsv", ".json", ".log", ".dat", ".ini", ""):
         with path.open(encoding="utf-8-sig", errors="replace") as stream:
             yield from stream
 
@@ -308,6 +318,8 @@ def requirements(columns,exclude=(),scope=""):
             bound=scope
         ident='REQ-'+str(len(rows)+1).zfill(3)
         r.update(id=ident,req_id=ident,unit=r['units'],source_document=r['document'],
+                 document_id=r['document'],source_doc=r['document'],source_clause=r['clause'],
+                 section=r['clause'],parameter=r['requirement'],description=r['requirement'],
                  items=bound,items_bound=bound,applies_to=bound)
         if 'unit' not in columns and 'units' not in columns and r['units'] not in ('-',''):
             r['value']=r['value']+' '+r['units']

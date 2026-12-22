@@ -919,5 +919,71 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         await self.check_failure(TimeoutError(), 1, left=290)
 
 
+
+class DecisionTests(unittest.TestCase):
+    def test_decision_destination(self):
+        import briefing
+        path=briefing.document_path
+        self.assertEqual(path("Read guide.docx. Save it as a.docx.", "/filesystem"),"/filesystem/a.docx")
+        self.assertEqual(path("a Word document named Form_01.docx, please", "/filesystem"),"/filesystem/Form_01.docx")
+        self.assertEqual(path("one memo under " + chr(96) + "output/", "/app/files/docs"),"/app/files/docs/output/Technical_Memorandum.docx")
+        self.assertEqual(path("Save as /filesystem/Job Files/a.docx.","/filesystem"),"/filesystem/Job Files/a.docx")
+        for s in ("Read a.docx","Save it as ../../a.docx","Save as /etc/a.docx"):
+            self.assertIsNone(path(s,"/filesystem"))
+
+    def test_dossier_render(self):
+        import briefing,subprocess,sources
+        try:
+            import docx
+        except ImportError:
+            self.skipTest("python-docx required")
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/"index.csv").write_text("extract,original,bytes,status\n001.txt,standard.pdf,100,text\n002.txt,notes.txt,10,text\n")
+            (root/"001.txt").write_text("First clause\nMaximum allowance 5 m")
+            (root/"002.txt").write_text("Measure the assembly")
+            (root/"designio.py").write_text(sources.OUTPUT_HELPERS,encoding="utf8")
+            subprocess.run([sys.executable,'-c',briefing.DOSSIER,d],input=b"Use standard.pdf",check=True)
+            self.assertIn("Maximum allowance 5 m",(root/"dossier.txt").read_text())
+            doc=root/"out"/"example.docx"
+            body="# Decision\n## Basis\n|key|value|\n|---|---|\n|width|5 m|\n"+"verified calculation\n"*20
+            subprocess.run([sys.executable,'-c',briefing.RENDER,str(doc),d],input=body.encode(),check=True)
+            self.assertEqual(docx.Document(doc).tables[0].cell(1,1).text,"5 m")
+
+
+
+class RecordTests(unittest.IsolatedAsyncioTestCase):
+    def test_explicit_targets(self):
+        import briefing,design
+        self.assertEqual(briefing.document_path("Save the finished record as /filesystem/R.docx","/filesystem"),"/filesystem/R.docx")
+        self.assertEqual(design.destination("Export output/build.py to output/results.ifc"),"output/build.py")
+        self.assertEqual(design.destination("Submit "+chr(96)+"submission/site.ifc"+chr(96)),"submission/site.ifc")
+        for s in ("../output/run.py","/not/output/run.py","output/../bad.ifc"):
+            self.assertIsNone(design.destination(s))
+
+    async def test_application_evidence(self):
+        import records
+        catalog=[dict(name="app_"+name,server="app",inputSchema={"properties":{"request":{}}})
+                 for name in ("list_pages","get_page","create_page")]
+        async def call(s,n,params):
+            self.assertEqual(s,"app")
+            if n=="app_list_pages":
+                data={"pages":[dict(id=1,title="Goals"),dict(id=3,title="Water pressure")]}
+                return json.dumps({"content":[{"text":json.dumps(data)}]})
+            self.assertEqual(n,"app_get_page")
+            return json.dumps({"structuredContent":{"page":{"content":"Doc "+str(params["request"]["id"])}}})
+        text=await records.collect(SimpleNamespace(catalog=catalog,_call=call),"check water pressure")
+        self.assertLess(text.index("Doc 3"),text.index("Doc 1"))
+
+    def test_export_script(self):
+        import design,subprocess,hashlib
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"doc.ifc"
+            p.write_text("ISO-10303-21;\n#1=IFCBUILDING('id');\nEND-ISO-10303-21;")
+            cmd=[sys.executable,'-c',design.CHECK,str(p)]
+            subprocess.run(cmd+['initial'],check=True)
+            self.assertNotEqual(subprocess.run(cmd+[hashlib.sha256(p.read_bytes()).hexdigest()],capture_output=True).returncode,0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,1 @@
+Saved and reopened /filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx.

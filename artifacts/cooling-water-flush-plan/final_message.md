@@ -1,0 +1,1 @@
+Deliverable saved to /filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/output/submission.zip and reopened. File readability confirmed. Engineering compliance and all source assumptions remain subject to review.

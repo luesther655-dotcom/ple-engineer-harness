@@ -1,0 +1,1 @@
+Deliverable saved to /filesystem/dc_structural__foundation_strategy__blind/output/submission.zip and reopened. File readability confirmed. Engineering compliance and all source assumptions remain subject to review.

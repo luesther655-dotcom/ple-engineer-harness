@@ -167,7 +167,17 @@ def lines(path):
                     e.dxf.name + " " + " ".join(f"{a.dxf.tag}={a.dxf.text}" for a in e.attribs)
                     if e.dxftype() == "INSERT" else e.dxf.text)
                 yield f"{e.dxf.layer} ({point.x:g},{point.y:g}) {text}"
-    elif ext in (".txt", ".md", ".csv", ".tsv", ".json"):
+    elif ext==".eml":
+        from email.parser import BytesParser
+        from email.policy import default
+        msg=BytesParser(policy=default).parsebytes(path.read_bytes())
+        for field in ('Subject','From','To','Cc','Date'):
+            if msg.get(field):
+                yield f"{field}: {msg[field]}"
+        body=msg.get_body(preferencelist=('plain','html'))
+        if body:
+            yield from body.get_content().splitlines()
+    elif ext in (".txt", ".md", ".xml", ".ies", ".csv", ".tsv", ".json", ".log", ".dat", ".ini", ""):
         with path.open(encoding="utf-8-sig", errors="replace") as stream:
             yield from stream
 
@@ -285,6 +295,43 @@ def intervals(start, end, holes):
         result.append((a,b))
     return result
 
+def guide(path,options=(),units="ENG"):
+    """Reconstruct editable paragraph text and literal outline numbers in SpecsIntact files."""
+    import xml.etree.ElementTree as ET
+    tree=ET.parse(path)
+    options={s.upper() for s in options}
+    def enabled(e):
+        if e.tag in ('NTE','NPR','AST','MTA','HDR','BRK','END'):return False
+        if e.tag in ('ENG','MET') and e.tag!=units:return False
+        if e.tag=='TAI':
+            opt=e.get('OPT','').upper()
+            if opt.startswith('NOT-') and opt[4:] in options:return False
+            if 'NOT-'+opt in options:return False
+        return True
+    def text(e):
+        if not enabled(e):return ''
+        return (e.text or '')+''.join(text(c)+(c.tail or '') for c in e)
+    def clean(e):return ' '.join(text(e).split())
+    def outline(node,levels):
+        index=0
+        for e in node:
+            if not enabled(e):continue
+            if e.tag in ('PRT','SPT'):
+                index+=1
+                yield from outline(e,levels+[index])
+            elif e.tag=='TTL':
+                prefix='.'.join(map(str,levels))+' ' if len(levels)>1 else ''
+                label=clean(e)
+                yield prefix+(label.upper() if len(levels)<3 else label)
+            elif e.tag=='REF':
+                for item in e:
+                    if enabled(item) and clean(item):yield clean(item)
+            elif e.tag in ('LST','OLG'):
+                for j,item in enumerate((x for x in e if enabled(x))):
+                    if clean(item):yield (chr(97+j)+'. ' if j<26 else str(j+1)+'. ')+clean(item)
+            elif clean(e):yield clean(e)
+    return list(outline(tree.getroot(),[]))+['-- End of Section --']
+
 def facts():
     target=Path(__file__).with_name('facts.tsv')
     if not target.exists():
@@ -308,6 +355,8 @@ def requirements(columns,exclude=(),scope=""):
             bound=scope
         ident='REQ-'+str(len(rows)+1).zfill(3)
         r.update(id=ident,req_id=ident,unit=r['units'],source_document=r['document'],
+                 document_id=r['document'],source_doc=r['document'],source_clause=r['clause'],
+                 section=r['clause'],parameter=r['requirement'],description=r['requirement'],
                  items=bound,items_bound=bound,applies_to=bound)
         if 'unit' not in columns and 'units' not in columns and r['units'] not in ('-',''):
             r['value']=r['value']+' '+r['units']
@@ -885,6 +934,59 @@ def crosswalk(candidates, request):
             +"\n"+"\n".join(layouts)[:5400]).strip()
 
 
+def interfaces(out, candidates):
+    """Expose machine-readable input layouts and client-provided output examples."""
+    contracts, summaries = {}, []
+    for _, name, key, lines in candidates:
+        path = Path(name)
+        ext = path.suffix.lower()
+        if ext not in ('.json','.md','.xml','.csv','.tsv','.xlsx','.xlsm'):
+            continue
+        text = "\n".join(lines)
+        priority = 0
+        if ext == '.md' and ('~~~json' in text or chr(96)*3+'json' in text or
+                re.search('schema|contract|standard|parameter|template', name, re.I)):
+            priority = 4
+            for match in re.finditer(r'(?:\x60{3}|~{3})json\s+([\s\S]*?)(?:\x60{3}|~{3})', text, re.I):
+                names = re.findall(r'([\w.-]+\.json)\b',text[:match.start()][-500:],re.I)
+                if names:
+                    try:
+                        example = json.loads(match.group(1))
+                        contracts[names[-1]] = {'example': example}
+                    except ValueError:
+                        pass
+        elif ext == '.json' and re.search(r'schema|template|contract',name,re.I):
+            priority = 5
+            try:
+                spec = json.loads(text)
+                fields = spec.get('columns') if isinstance(spec,dict) else None
+                if isinstance(fields,list) and all(isinstance(c,str) for c in fields):
+                    label = re.search(r'[\w.-]+\.csv\b',str(spec.get('title','')),re.I)
+                    if label:
+                        contracts[label.group()] = {'columns': fields}
+            except ValueError:
+                pass
+        elif ext == '.xml':
+            priority = 3 if len(text)<44000 else 1
+            try:
+                tree = ET.fromstring(text)
+                ids = [x.attrib.get('id') for x in tree.iter() if x.attrib.get('id')]
+                text = f"root={tree.tag} children={len(tree)} ids={ids[:80]}\n"+text
+            except ET.ParseError:
+                pass
+        elif ext in ('.csv','.tsv','.xlsx','.xlsm'):
+            priority = 2
+            text = str(len(lines))+" nonempty lines\n"+"\n".join(lines[:10]+[x for x in lines[10:] if x.startswith('--- sheet ')][:20])
+        if priority:
+            cap = 25000 if priority >= 3 else 1300
+            summaries.append((priority, f"LAYOUT {key} {name}\n"+text[:cap]))
+    (out/'interfaces.json').write_text(json.dumps(contracts),encoding="utf8")
+    if summaries:
+        return "INPUT LAYOUTS AND CLIENT INTERFACES (respect exact key case and nesting)\n"+(
+            "\n".join(x for _,x in sorted(summaries,reverse=True)))[:44500]+"\n"
+    return ""
+
+
 def focus(out, candidates, request):
     """Keep context around clauses and give named files preference over incidental mentions."""
     selected = []
@@ -909,7 +1011,8 @@ def focus(out, candidates, request):
     result = []
     paired = crosswalk(candidates,request)
     (out/"items.txt").write_text(paired,encoding="utf-8")
-    left = 122000
+    layout = interfaces(out, candidates)
+    left = 140000
     for priority,score,name,key,lines in sorted(selected,reverse=True):
         if left < 600:
             break
@@ -936,6 +1039,8 @@ def focus(out, candidates, request):
                 body = body[:limit*2//3]+"\n[...see full extract...]\n"+body[-limit//3:]
         result.append(f"EXTRACT {key} {name}\n{body}")
         left -= len(result[-1].encode("utf-8"))
+    if layout:
+        result.insert(1,layout)
     (out / "focus.txt").write_text("\n\n".join(result), encoding="utf-8")
 
 

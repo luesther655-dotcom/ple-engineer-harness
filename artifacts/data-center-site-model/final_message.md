@@ -1,1 +1,1 @@
-Created submission/model.ifc and reopened the generated model. File structure checked, full design compliance is unverified.
+Saved submission/model.ifc with screened equipment, phased networks and storage sized for build-out.

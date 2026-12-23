@@ -637,7 +637,59 @@ class TestHelpers(unittest.TestCase):
             self.assertNotEqual(msgs[2]["role"], "tool")
 
 
+class CoordinationTests(unittest.TestCase):
+    def test_wall_budget(self):
+        for remain in (None,0,120,21000,21600,30000):
+            n=serve.agent_budget(remain)
+            self.assertGreaterEqual(n,0)
+            self.assertLessEqual(n,.90*min(21600,21600 if remain is None else remain))
+
+    def test_branch_sliding_and_tee(self):
+        import design
+        plan={'parts':[
+            dict(name='Obstacle',kind='IfcColumn',size=[50,50,500],center=[200,300,100]),
+            dict(name='Main',kind='IfcPipeSegment',width=40,path=[[0,0,100],[0,900,100]]),
+            dict(name='Branch',kind='IfcPipeSegment',width=40,slide=100,path=[[0,300,100],[400,300,100]])]}
+        self.assertEqual(design.evaluate_plan(plan)[0],(1,1,0))
+        improved=design.adjust_branches(plan)
+        self.assertEqual(design.evaluate_plan(improved)[0],(0,0,0))
+        self.assertEqual(plan['parts'][2]['path'][0][1],300)
+        self.assertEqual(improved['parts'][0],plan['parts'][0])
+        improved['parts'][2]['path'][0][0]=50
+        self.assertEqual(design.evaluate_plan(improved)[0],(1,0,1))
+
+    def test_array_omissions_and_elbow(self):
+        import design
+        quality,r=design.evaluate_plan({'parts':[
+            dict(name='Solid',kind='IfcColumn',size=[100,100,500],center=[100,100,100],
+                 repeat=[[5,200,0,0]],omit=[[2]]),
+            dict(name='Bend',kind='IfcPipeSegment',width=25,path=[[300,0,100],[300,300,100],[600,300,100]])]})
+        self.assertEqual(quality,(0,0,0))
+        self.assertEqual(r['solids'],6)
+
+    def test_power_and_hydraulic_flags(self):
+        ns={}
+        start=serve.DETAIL.index('def engineering_consistency')
+        exec('import re\n'+serve.DETAIL[start:serve.DETAIL.index('def inventory')],ns)
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ns['engineering_consistency'](['design_current_a','corrected_ampacity_a','sets'],[[60,40,2],[60,40,1]])
+            ns['engineering_consistency'](['flow_gpm','inside_diameter_in','velocity_fps'],[[40,2,1]])
+        self.assertEqual(out.getvalue().count('PHYSICAL CHECK'),2)
+        self.assertEqual(out.getvalue().count('below design load'),1)
+        self.assertIn('4.085',out.getvalue())
+
+
 class TestEndToEndFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_timed_solve_stops_slow_work(self):
+        session=FakeSession()
+        session.final_message='committed draft'
+        with patch.object(serve,'agent_budget',return_value=.01):
+            async def long_work(s):
+                await asyncio.sleep(30)
+            with patch.object(serve,'solve',side_effect=long_work):
+                self.assertEqual(await serve.timed_solve(session),'committed draft')
+
     async def test_review_uses_probe_and_builder_path(self):
         s = FakeSession()
         s.workdir = "/filesystem"
@@ -912,7 +964,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         await self.check_failure(TimeoutError(), 3)
 
     async def test_rate_limit(self):
-        await self.check_failure(RuntimeError("RESOURCE_EXHAUSTED"), 5)
+        await self.check_failure(RuntimeError("RESOURCE_EXHAUSTED"), 7)
 
     async def test_no_retry_near_deadline(self):
         await self.check_failure(RuntimeError("429"), 1, left=290)
@@ -975,6 +1027,119 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
         text=await records.collect(SimpleNamespace(catalog=catalog,_call=call),"check water pressure")
         self.assertLess(text.index("Doc 3"),text.index("Doc 1"))
 
+    def test_cross_reference(self):
+        import briefing,subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            (d/'index.csv').write_text('extract,original,bytes,status\n001.txt,log.csv,60,text\n002.txt,list.tsv,48,text\n')
+            (d/'001.txt').write_text('Plant 1\nA-041 revised equipment\nKey Q9B')
+            (d/'002.txt').write_text('Plant 2\nA-041 outstanding hold\n')
+            r=subprocess.run([sys.executable,'-c',briefing.CROSS_REFERENCES,tmp],
+                             capture_output=True,text=True,input='Check plant\n--LEADS--\nLook up A-041')
+            self.assertEqual(r.returncode,0,r.stderr)
+            text=(d/'matches.txt').read_text()
+            self.assertIn("outstanding hold",text)
+            self.assertIn("revised equipment",text)
+
+    def test_balanced_source_batches(self):
+        import briefing, subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            index=['extract,original,bytes,status']
+            for i in range(50):
+                name=f'{i:03d}.txt'
+                index.append(f'{name},manual_{i}.pdf,12000,text')
+                (d/name).write_text(('Notes on installation\n'*470)+f'Condition {i} requires approval.\n')
+            index.append('000.txt,copy.pdf,12000,text')
+            (d/'index.csv').write_text('\n'.join(index))
+            r=subprocess.run([sys.executable,'-c',briefing.DOSSIER,tmp],input='Check approval.',
+                             capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr)
+            all_text=(d/'dossier.txt').read_text()
+            pair=[(d/f'audit{i}.txt').read_text() for i in range(2)]
+            self.assertEqual(all_text.count('.pdf ==='),50)
+            for i in range(50):
+                key=f'Condition {i} requires approval.'
+                self.assertIn(key,all_text)
+                self.assertEqual(sum(key in part for part in pair),1)
+
+    def test_document_plate(self):
+        import briefing,subprocess
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            Image.new('RGB',(300,200)).save(root/'sheet.png')
+            (root/'index.csv').write_text("extract,original,bytes,status\n001.txt,sheet.png,100,original only\n")
+            r=subprocess.run([sys.executable,'-c',briefing.PLATES,str(root),str(root)],
+                             capture_output=True,text=True,input='PLATES 001')
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertEqual(json.loads(r.stdout),[['plate0.jpg','sheet.png']])
+            self.assertTrue((root/'plate0.jpg').read_bytes().startswith(bytes([255,216])))
+
+    def test_separations(self):
+        import parcel
+        d={'buildings':[{'name':'A','rect':[1,1,4,5]},{'name':'B','rect':[7,9,9,11]}],
+           'psets':{'Network':{'data':[{'id':'r','type':'road','width_m':2,'geom':[[0,4],[9,4]]}]}}}
+        m=parcel.measure(d)
+        self.assertEqual(m['separation']['A to B'],5)
+        self.assertEqual(m['path_length']['r'],9)
+        self.assertEqual(m['possible_clashes'],[('A','r')])
+
+    def test_site_geometry(self):
+        import design
+        spec={'buildings':[{'name':'Depot','rect':[1,1,9,7],'height':9,'levels':2},
+                          {'name':'Pond','height':0,'polygon':[[5,20],[7,24],[8,18]]}],
+              'psets':{'Meta':{'Route':{'paths':[]}}}}
+        step=design.massing(json.dumps(spec))
+        self.assertEqual(step.count('=IFCBUILDING('),2)
+        self.assertEqual(step.count('=IFCBUILDINGSTOREY('),2)
+        self.assertIn('IFCTEXT',step)
+        self.assertIn('-0.25',step)
+
+    def test_scene_builder(self):
+        import design
+        code=design.scene_script('{"parts":[{"kind":"IfcWall","name":"Wall"}]}','class Scene: pass')
+        compile(code,'test','exec')
+        self.assertIn('deliver(',code)
+        for response in ['empty', '{"parts":[]}', '{"parts":2}']:
+            with self.assertRaises(ValueError):
+                design.scene_script(response,'')
+
+    def test_visibility(self):
+        import design
+        ns={}
+        exec(design.ROUTE,ns)
+        route=ns['rect_route']
+        self.assertEqual(route((0,0),(2,0),[]),[(0,0),(2,0)])
+        points=route((0,0),(10,0),[(4,-1,6,1)],1,(-1,-5,12,5))
+        self.assertEqual(sum(abs(a-c)+abs(b-d) for (a,b),(c,d) in zip(points,points[1:])),14)
+        self.assertRaises(ValueError,route,(0,0),(1,1),[(0,0,3,3)],1)
+        self.assertRaises(ValueError,route,(0,0),(5,0),[(1,-3,2,3)],0,(-1,-1,6,1))
+
+    def test_interface_audit(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            xml=root/"log.xml"
+            xml.write_text('<records><note id="item-7"/></records>')
+            block=chr(96)*3
+            info=sources.interfaces(root,[(1,'log.xml','r',list(sources.lines(xml))),
+                (1,'template.schema.json','s',['{"title":"items.csv","columns":["KEY_ID"]}']),
+                (1,'owner.md','t',['report.json',block+'json','{"area":{"<LABEL>":{"load":2}}}',block])])
+            self.assertIn('item-7',info)
+            path=root/'test.zip'
+            with zipfile.ZipFile(path,'w') as z:
+                z.writestr('items.csv','KEY_ID\n""\n')
+                z.writestr('report.json','{"area":{"A":{"load":"2"}}}')
+            r=subprocess.run([sys.executable,'-c',serve.PROBE+serve.CODE_CHECK,str(path),tmp,
+                              sources.CODE_PATTERN],capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertIn('blank for all records',r.stdout)
+            self.assertIn('area.A.load expected int',r.stdout)
+
     def test_export_script(self):
         import design,subprocess,hashlib
         with tempfile.TemporaryDirectory() as d:
@@ -984,6 +1149,75 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
             subprocess.run(cmd+['initial'],check=True)
             self.assertNotEqual(subprocess.run(cmd+[hashlib.sha256(p.read_bytes()).hexdigest()],capture_output=True).returncode,0)
 
+
+class RowScheduleTests(unittest.TestCase):
+    def test_preserve_note(self):
+        import briefing
+        draft="Memo\n\nCheck status pending.\n| a | 5 |\nRetain all signed records."
+        edit=[{'line':3,'mode':'after','text':'Verify the date.'},
+              {'line':4,'mode':'replace','text':'| a | 7 |'}]
+        self.assertEqual(briefing.edited_note(draft,edit),
+            "Memo\n\nCheck status pending.\nVerify the date.\n| a | 7 |\nRetain all signed records.")
+        self.assertIsNone(briefing.edited_note(draft,edit+edit))
+        self.assertIsNone(briefing.edited_note(draft,[dict(edit[1],line=0)]))
+        self.assertIsNone(briefing.edited_note(draft,[dict(edit[1],text='missing table')]))
+
+    def test_guide_paragraphs(self):
+        import sources
+        helper={}
+        exec(sources.OUTPUT_HELPERS,helper)
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'section.SEC'
+            path.write_text('<SEC><SCN>SECTION 00</SCN><NTE>EDITOR NOTE</NTE>'
+                '<PRT><TTL>PART 1</TTL><SPT><TTL>Products</TTL>'
+                '<TXT>Provide <TAI OPT="NOT-TEST">alternative</TAI><TAI OPT="TEST">approved</TAI> equipment.</TXT>'
+                '</SPT></PRT></SEC>')
+            self.assertEqual(helper['guide'](path,['TEST']),['SECTION 00','PART 1',
+                '1.1 PRODUCTS','Provide approved equipment.','-- End of Section --'])
+
+    def test_site_requirements(self):
+        import campus
+        data=campus.standards("""Set back at least 22 m. Class H-1: 19 m to any occupied building.
+            Aggregate footprint shall not exceed 20 percent. Surface area of at least 12 percent.
+            Hazardous-use structures: within 21 m. Sound shall not exceed 45 dB.
+            No structure shall exceed 18 m in height.
+            Weighted utility quantity shall not exceed 580.
+            Phase 1 roadway length times 0.5 shall not exceed 400.""")
+        self.assertEqual(data['early'],400)
+        self.assertEqual(data['coverage'],.2)
+        self.assertEqual(data['limit'],45)
+
+    def test_penetration(self):
+        import coordination as c
+        cut=c.notch((0,0,1500,800),[(250,200,750,600),(1200,-10,1800,500)])
+        self.assertEqual(sum((u-x)*(v-y) for x,y,u,v in cut),850000)
+        self.assertTrue(all(u>x and v>y for x,y,u,v in cut))
+
+    def test_schedule(self):
+        import coordination as c
+        self.assertEqual(c.tile_x('AA10',500),13000)
+        self.assertEqual(c.bays('2R3 CU CA 2—500 SP',{'R3':540},430),
+            [('R3',540),('R3',540),('CU',430),('CA',0),('—500',500),('—500',500),('SP',430)])
+    def test_aisle_routing(self):
+        import coordination as c
+        result=list(c.corridors([(1700,8000),(4200,7000),(8000,6000)],[(2900,300)],500,2000))
+        self.assertEqual(len(result),2)
+        self.assertGreater(abs(result[0][0]-2900),550)
+        self.assertEqual(result[0][1],8000)
+    def test_model(self):
+        import coordination as c,design
+        s=dict(room=[16000,9000],cutout=[0,0],soffit=3800,void=950,panel=40,clear=2700,
+            grid_x=[12500],grid_y=[3000],column=400,tile=500,widths={'R1':500},inline_width=500,standoff=480,
+            row_chain=[2200,2600],rows=[[tag,9,'E01',1000,1900,face,'4R1 CU CA 5R1','T01']
+            for tag,face in [('K','North'),('L','South')]],row_length=6500,pdu=[750,800,1700],
+            cooler=[1100,800,1800],perimeter=['C01','Q01'],heads=[1000,1000,2300,2300],drop=30,
+            low_head=1700,roofs=[['K','L',1600,50,1900,45]],aisle_count=4,tray=[500,100],
+            bus=[180,150],pipe=180,power_entry=2800,water_entry=2900,spacing=300,reach=2000,coverage=.85)
+        for depth in (950,530):
+            s['void']=depth
+            score,stats=design.evaluate_plan(c.assemble(s))
+            self.assertEqual(score,(0,0,0),stats)
+            self.assertEqual(len(stats['networks']),3)
 
 if __name__ == "__main__":
     unittest.main()

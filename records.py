@@ -7,7 +7,7 @@ from collections import Counter
 
 
 def unpack(raw):
-    for _ in range(5):
+    for _ in range(9):
         if isinstance(raw, str):
             try:
                 raw=json.loads(raw)
@@ -83,8 +83,19 @@ async def collect(mcp,query):
             return {}
 
     async def load(kind,tool,params,key,detail,identifier,arg,limit,capacity):
-        result=await get(tool,params)
+        result=await get(tool,dict(page_size=80) if kind=="Cases" else params)
+        if kind=="Cases" and not result.get(key):
+            result=await get(tool,params)
         items=[a for a in (result.get(key) or []) if isinstance(a,dict)]
+        if kind=='Cases' and len(items)==params['page_size']:
+            seen={a.get('id') for a in items}
+            for i in range(2,5):
+                page=await get(tool,dict(params,page=i))
+                batch=[a for a in (page.get(key) or []) if isinstance(a,dict) and a.get('id') not in seen]
+                items.extend(batch)
+                seen.update(a.get('id') for a in batch)
+                if len(batch)<params['page_size']:
+                    break
         if not items:
             return ""
         selected=rank(items,query)[:limit]
@@ -97,9 +108,12 @@ async def collect(mcp,query):
         print(f"records {kind} listed={len(items)} read={sum(map(bool,fetched))}",flush=True)
         return "\n"+kind+" (selected records, check dates and revisions)\n"+"\n".join(lines)[:capacity]
     requests=[
-        load("Mail","list_mails",dict(limit=100),"mails","read_mail","mail_id","mail_id",18,22000),
-        load("Wiki","list_pages",dict(limit=100),"pages","get_page","id","id",10,24000),
-        load("Cases","list_work_packages",dict(page_size=100),"work_packages",None,"","",50,17000),
+        load("Mail","list_mails",dict(limit=20),"mails","read_mail","mail_id","mail_id",20,34000),
+        load("Wiki","list_pages",dict(limit=100),"pages","get_page","id","id",18,43000),
+        load("Cases","list_work_packages",dict(page_size=20),"work_packages",None,"","",50,31000),
     ]
     parts=await asyncio.gather(*requests,return_exceptions=True)
+    for x in parts:
+        if isinstance(x,Exception):
+            print('records unavailable',type(x).__name__,flush=True)
     return "".join(x for x in parts if isinstance(x,str))

@@ -1,406 +1,283 @@
-#!/usr/bin/env python3
-"""
-MEP Coordination Solver for Data Hall (hall_seed005_d100).
-Rebuilds room elements, equipment, columns, containment, and sprinkler grid,
-and generates clash-free, connected MEP routes (Cable Tray, Busway, Chilled Water).
-Outputs IFC4 model to sys.argv[1] (default: output/model.ifc) and reconciliation log.
-"""
-
+"""Deterministic axis-aligned IFC4 primitives. Spatial inputs are in millimetres."""
 import sys
-import os
-import math
-import json
 import uuid
-import numpy as np
+import math
+import itertools
+from collections import Counter, defaultdict
 
-try:
-    import ifcopenshell
-    import ifcopenshell.api
-except ImportError:
-    print("Error: ifcopenshell is required.")
-    sys.exit(1)
 
-OUTPUT_IFC = sys.argv[1] if len(sys.argv) > 1 else os.path.join("output", "model.ifc")
-RECON_JSON = os.path.join(os.path.dirname(OUTPUT_IFC), "reconciliation.json")
+class Scene:
+    def __init__(self, name='Project'):
+        import ifcopenshell
+        import ifcopenshell.guid
+        self.guid=ifcopenshell.guid
+        self.model=ifcopenshell.file(schema='IFC4')
+        self.items=[]
+        self.bounds=[]
+        self.counter=0
+        self.schema=ifcopenshell.ifcopenshell_wrapper.schema_by_name("IFC4")
+        create=self.model.create_entity
+        self.world=self.place((0,0,0))
+        self.context=create('IfcGeometricRepresentationContext',ContextType='Model',
+                            CoordinateSpaceDimension=3,Precision=1e-5,WorldCoordinateSystem=self.world)
+        unit=create('IfcSIUnit',UnitType='LENGTHUNIT',Prefix='MILLI',Name='METRE')
+        self.project=self.root('IfcProject',Name=name,RepresentationContexts=[self.context],
+                               UnitsInContext=create('IfcUnitAssignment',Units=[unit]))
+        parent=self.project
+        for kind in ['IfcSite','IfcBuilding','IfcBuildingStorey']:
+            node=self.root(kind,Name=kind[3:],CompositionType='ELEMENT',
+                           ObjectPlacement=create('IfcLocalPlacement',RelativePlacement=self.world))
+            self.root('IfcRelAggregates',RelatingObject=parent,RelatedObjects=[node])
+            parent=node
+        self.storey=parent
+        self.storey.Elevation=0.0
 
-def create_guid():
-    return ifcopenshell.guid.compress(uuid.uuid4().hex)
+    def root(self,kind,**attributes):
+        self.counter+=1
+        gid=self.guid.compress(uuid.uuid5(uuid.NAMESPACE_OID,kind+str(self.counter)).hex)
+        return self.model.create_entity(kind,GlobalId=gid,**attributes)
 
-# --- Geometry & Modeling Constants from Drawings ---
-# Structural Grid & Room
-# Columns at Grid 1, 2, 3: Y = 7050, 7050+7200=14250, 14250+7200=21450
-# Grid A, B, C: X = 7050, 7050+7200=14250, 14250+7200=21450
-# Room outline: 27000 (X) x 24000 (Y). East indentation north of Y=14400 / 14250.
-# Column dimensions: 600 x 600 mm, full height (Z: -600 to 3050).
-COLUMN_POSITIONS = [
-    (7050, 7050), (14250, 7050), (21450, 7050),
-    (7050, 14250), (14250, 14250), (21450, 14250),
-    (7050, 21450), (14250, 21450)
-]
+    def place(self,xyz,axis=(0,0,1),ref=(1,0,0)):
+        f=self.model
+        return f.createIfcAxis2Placement3D(f.createIfcCartesianPoint(tuple(map(float,xyz))),
+               f.createIfcDirection(tuple(map(float,axis))),f.createIfcDirection(tuple(map(float,ref))))
 
-# Vertical Datums (A-301, A-602)
-ELEV_SLAB = -600.0
-ELEV_FF = 0.0
-ELEV_CLEAR_HEADROOM = 2600.0
-ELEV_SOFFIT = 3050.0
-ELEV_DEFLECTOR = 3024.6  # 25.4 below soffit -> 3024.6 (or 3025)
-ELEV_SPRINKLER_KEEP_CLEAR = 2564.6  # 460 below deflector
-
-# Access Floor Panels: 600x600, 35mm thick, Top at 0.0, Bottom at -35.
-# Underfloor space: -600 to -35. (usable for routing per contract)
-
-# Equipment Schedule (A-601)
-# Perimeter CRAH-01..04: 1200x900x2000. Y_centre = 450 (south wall at Y=0), Facing North
-# CRAH Tiles: B01 (X=1200), P01 (X=9600), AC01 (X=16800), AQ01 (X=25200) approx.
-PERIMETER_CRAHS = [
-    {"tag": "CRAH-01", "x": 1800, "y": 450, "w": 1200, "d": 900, "h": 2000},
-    {"tag": "CRAH-02", "x": 10200, "y": 450, "w": 1200, "d": 900, "h": 2000},
-    {"tag": "CRAH-03", "x": 17400, "y": 450, "w": 1200, "d": 900, "h": 2000},
-    {"tag": "CRAH-04", "x": 24600, "y": 450, "w": 1200, "d": 900, "h": 2000},
-]
-
-# Rows A, B, C, D (A-101, A-601)
-# Row A: Y = 3000, Front South, Depth 1200. (Y range: 2400 to 3600)
-# Row B: Y = 5935, Front North, Depth 1070. (Y range: 5400 to 6470)
-# Row C: Y = 8400, Front South, Depth 1200. (Y range: 7800 to 9000)
-# Row D: Y = 11335, Front North, Depth 1070. (Y range: 10800 to 11870)
-ROW_Y = [3000, 5935, 8400, 11335]
-ROW_CONFIGS = [
-    {"row": "A", "y": 3000, "depth": 1200, "facing": "SOUTH"},
-    {"row": "B", "y": 5935, "depth": 1070, "facing": "NORTH"},
-    {"row": "C", "y": 8400, "depth": 1200, "facing": "SOUTH"},
-    {"row": "D", "y": 11335, "depth": 1070, "facing": "NORTH"},
-]
-
-# PDUs: 762W x 813D x 1959H (A-601)
-# PDU-01: Row A, Front South, Tile AN05 -> X ~ 23800, Y = 3000
-# PDU-02: Row B, Front North, Tile AM10 -> X ~ 23200, Y = 5935
-# PDU-03: Row C, Front South, Tile AL14 -> X ~ 22600, Y = 8400
-# PDU-04: Row D, Front North, Tile AO19 -> X ~ 24400, Y = 11335
-PDUS = [
-    {"tag": "PDU-01", "x": 23800, "y": 3000, "w": 762, "d": 813, "h": 1959, "facing": "SOUTH"},
-    {"tag": "PDU-02", "x": 23200, "y": 5935, "w": 762, "d": 813, "h": 1959, "facing": "NORTH"},
-    {"tag": "PDU-03", "x": 22600, "y": 8400, "w": 762, "d": 813, "h": 1959, "facing": "SOUTH"},
-    {"tag": "PDU-04", "x": 24400, "y": 11335, "w": 762, "d": 813, "h": 1959, "facing": "NORTH"},
-]
-
-# Service Entries (M-101, E-101) at West Wall (X = 300, Y = 12470)
-ENTRY_X = 300.0
-ENTRY_Y = 12470.0
-
-# Service dimensions (A-602):
-# CT-1 (Cable Tray): 683 W x 127 H
-# BW-1 (Busway): 128 W x 147 H
-# CHW-1 (Chilled Water): OD 114.3 + 2 * 25.4 insulation = 165.1 mm outer OD
-
-def main():
-    os.makedirs(os.path.dirname(OUTPUT_IFC), exist_ok=True)
-    
-    # Init IFC4 Model
-    model = ifcopenshell.file(schema="IFC4")
-    
-    # Project & Spatial Hierarchy
-    project = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcProject", name="DataCenter_Seed005")
-    ifcopenshell.api.run("unit.assign_unit", model, length={"is_metric": True, "raw": "MILLIMETRE"})
-    
-    context = ifcopenshell.api.run("context.add_context", model, context_type="Model")
-    body = ifcopenshell.api.run("context.add_context", model, context_type="Model",
-                                context_identifier="Body", target_view="MODEL_VIEW", parent=context)
-    
-    site = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcSite", name="Site")
-    building = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuilding", name="Building")
-    storey = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuildingStorey", name="DataHall_1")
-    
-    ifcopenshell.api.run("aggregate.assign_object", model, relating_object=project, products=[site])
-    ifcopenshell.api.run("aggregate.assign_object", model, relating_object=site, products=[building])
-    ifcopenshell.api.run("aggregate.assign_object", model, relating_object=building, products=[storey])
-    
-    # Helper to add extruded solid geometry
-    def add_box(product, w, d, h, center_x, center_y, base_z, rot_deg=0.0):
-        # Placement matrix in METRES as per specification!
-        rad = math.radians(rot_deg)
-        cos_r = math.cos(rad)
-        sin_r = math.sin(rad)
-        
-        # 4x3 matrix or axis placement
-        # ifcopenshell geometry representation
-        pt1 = model.createIfcCartesianPoint((-w/2.0, -d/2.0))
-        pt2 = model.createIfcCartesianPoint((w/2.0, -d/2.0))
-        pt3 = model.createIfcCartesianPoint((w/2.0, d/2.0))
-        pt4 = model.createIfcCartesianPoint((-w/2.0, d/2.0))
-        poly = model.createIfcPolyline([pt1, pt2, pt3, pt4, pt1])
-        profile = model.createIfcArbitraryClosedProfileDef("AREA", None, poly)
-        
-        dir_z = model.createIfcDirection((0.0, 0.0, 1.0))
-        solid = model.createIfcExtrudedAreaSolid(profile, None, dir_z, float(h))
-        shape = model.createIfcShapeRepresentation(body, "Body", "SweptSolid", [solid])
-        
-        if product.Representation:
-            product.Representation.Representations.append(shape)
-        else:
-            product.Representation = model.createIfcProductDefinitionShape(None, None, [shape])
-        
-        # Placement in meters
-        loc = model.createIfcCartesianPoint((float(center_x)/1000.0, float(center_y)/1000.0, float(base_z)/1000.0))
-        axis = model.createIfcDirection((0.0, 0.0, 1.0))
-        ref_dir = model.createIfcDirection((cos_r, sin_r, 0.0))
-        placement = model.createIfcAxis2Placement3D(loc, axis, ref_dir)
-        product.ObjectPlacement = model.createIfcLocalPlacement(None, placement)
-
-    # 1. Structural Columns
-    for i, (cx, cy) in enumerate(COLUMN_POSITIONS):
-        col = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcColumn", name=f"COL-{i+1}")
-        add_box(col, 600, 600, ELEV_SOFFIT - ELEV_SLAB, cx, cy, ELEV_SLAB)
-        ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[col])
-
-    # 2. Cabinets (Server & Distributor) & In-Row CRAHs
-    # Build rows with typical server racks: 600W x 1200/1070D x 2000H, from X=3000 to X=21000
-    for r_idx, rcfg in enumerate(ROW_CONFIGS):
-        cur_x = 2600.0
-        cab_count = 1
-        while cur_x <= 20800:
-            # Skip cross-aisle or structural interference
-            # Check column keep-out:
-            near_col = any(abs(cur_x - cx) < 600 and abs(rcfg["y"] - cy) < 800 for cx, cy in COLUMN_POSITIONS)
-            if near_col:
-                cur_x += 600
-                continue
-            
-            # Place in-row CRAH every ~6000mm
-            if cab_count % 8 == 0:
-                crah = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcEnergyConversionDevice",
-                                           name=f"CRAH-{rcfg['row']}{cab_count//8:02d}", predefined_type="USERDEFINED")
-                crah.ObjectType = "InRowCRAH"
-                add_box(crah, 600, rcfg["depth"], 2000, cur_x, rcfg["y"], 0.0)
-                ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[crah])
+    def attach(self,item,title,values):
+        create=self.model.create_entity
+        props=[]
+        for key,val in values.items():
+            if isinstance(val,tuple):
+                t,val=val
             else:
-                rack = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcFurniture",
-                                           name=f"RACK-{rcfg['row']}{cab_count:02d}", predefined_type="USERDEFINED")
-                rack.ObjectType = "Rack"
-                rot = 180.0 if rcfg["facing"] == "SOUTH" else 0.0
-                add_box(rack, 600, rcfg["depth"], 2000, cur_x, rcfg["y"], 0.0, rot)
-                ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[rack])
-            
-            cur_x += 600
-            cab_count += 1
+                t={int:'IfcInteger',float:'IfcReal',bool:'IfcBoolean'}.get(type(val),'IfcLabel')
+            if t in ('IfcText','IfcLabel','IfcIdentifier'):val=str(val)
+            props.append(create('IfcPropertySingleValue',Name=key,NominalValue=create(t,val)))
+        if props:
+            self.root('IfcRelDefinesByProperties',RelatedObjects=[item],
+                      RelatingPropertyDefinition=self.root('IfcPropertySet',Name=title,HasProperties=props))
 
-    # 3. Perimeter CRAHs
-    for pc in PERIMETER_CRAHS:
-        crah = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcEnergyConversionDevice",
-                                   name=pc["tag"], predefined_type="UNITARYEQUIPMENT")
-        add_box(crah, pc["w"], pc["d"], pc["h"], pc["x"], pc["y"], 0.0)
-        ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[crah])
+    def classify(self,kind,pre,obj):
+        """Resolve IFC enumeration labels and preserve custom type names on the object."""
+        try:
+            entity=self.schema.declaration_by_name(kind)
+            if entity.is_abstract() or 'Representation' not in {v.name() for v in entity.all_attributes()}:
+                raise ValueError(kind)
+        except (ValueError,RuntimeError,AttributeError):
+            alias=str(kind).removeprefix('Ifc').upper()
+            for candidate in ('IfcCableSegment','IfcPipeSegment','IfcDuctSegment','IfcCableCarrierSegment',
+                              'IfcFlowMeter','IfcFurniture','IfcElectricDistributionBoard','IfcSanitaryTerminal'):
+                decl=self.schema.declaration_by_name(candidate)
+                enum=next((a for a in decl.all_attributes() if a.name()=='PredefinedType'),None)
+                if enum and alias in enum.type_of_attribute().declared_type().enumeration_items():
+                    return candidate,alias,obj
+            return 'IfcBuildingElementProxy','USERDEFINED',obj or kind
+        attr=next((a for a in entity.all_attributes() if a.name()=='PredefinedType'),None)
+        if not attr:
+            return kind,None,obj or pre
+        if pre:
+            options=attr.type_of_attribute().declared_type().enumeration_items()
+            pre=str(pre).strip('. ').upper()
+            if pre not in options:
+                obj=obj or pre
+                pre='USERDEFINED' if 'USERDEFINED' in options else 'NOTDEFINED'
+        return kind,pre,obj
 
-    # 4. PDUs
-    for pdu_def in PDUS:
-        pdu = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcElectricDistributionBoard",
-                                  name=pdu_def["tag"], predefined_type="CONSUMERUNIT")
-        rot = 180.0 if pdu_def["facing"] == "SOUTH" else 0.0
-        add_box(pdu, pdu_def["w"], pdu_def["d"], pdu_def["h"], pdu_def["x"], pdu_def["y"], 0.0, rot)
-        ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[pdu])
+    def box(self,kind,name,center,size,angle=0,pre=None,obj=None,psets=None,axis='z',round_section=False):
+        # Extrusion uses the local Z direction. Right-angle plan rotations preserve the centre.
+        f=self.model
+        dx,dy,dz=map(float,size)
+        assert min(dx,dy,dz)>0,(name,size)
+        u,v,w,normal,ref={'z':(dx,dy,dz,(0,0,1),(1,0,0)),
+                          'x':(dy,dz,dx,(1,0,0),(0,1,0)),
+                          'y':(dz,dx,dy,(0,1,0),(0,0,1))}[axis]
+        if round_section:
+            assert abs(u-v)<1e-5,(name,size)
+            profile=f.create_entity('IfcCircleProfileDef',ProfileType='AREA',Radius=u/2)
+        else:
+            profile=f.create_entity('IfcRectangleProfileDef',ProfileType='AREA',XDim=u,YDim=v)
+        local=self.place([-a*w/2 for a in normal],normal,ref)
+        solid=f.createIfcExtrudedAreaSolid(profile,local,f.createIfcDirection((0.,0.,1.)),w)
+        rep=f.createIfcShapeRepresentation(self.context,'Body','SweptSolid',[solid])
+        a=math.radians(angle)
+        c,s=math.cos(a),math.sin(a)
+        pl=self.place(center,ref=(c,s,0))
+        args=dict(Name=str(name),ObjectPlacement=f.createIfcLocalPlacement(None,pl),
+                  Representation=f.create_entity('IfcProductDefinitionShape',Representations=[rep]))
+        kind,pre,obj=self.classify(kind,pre,obj)
+        if pre is not None:args['PredefinedType']=pre
+        if obj or pre=='USERDEFINED':args['ObjectType']=obj or str(name)
+        item=self.root(kind,**args)
+        for title,values in (psets or {}).items():
+            self.attach(item,title,values)
+        self.items.append(item)
+        span=[abs(c)*dx+abs(s)*dy,abs(s)*dx+abs(c)*dy,dz]
+        self.bounds.append((str(name),tuple((x-r/2,x+r/2) for x,r in zip(center,span))))
+        return item
 
-    # 5. Cold-Aisle Containment Roofs (Rows B/C contained aisle)
-    # Aisle between Row B and Row C: Y = (5935+1070/2 + 8400-1200/2)/2 = (6470 + 7800)/2 = 7135
-    # Roof width = 1530mm, thickness = 55.5mm, underside at 2000mm
-    roof = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuildingElementProxy",
-                               name="ContainmentRoof-BC", predefined_type="USERDEFINED")
-    roof.ObjectType = "AisleContainment"
-    add_box(roof, 18000, 1530, 55.5, 11700, 7135, 2000.0)
-    ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[roof])
+    def run(self,kind,name,a,b,width,height=None,**opts):
+        axes=[i for i in range(3) if abs(a[i]-b[i])>1e-5]
+        assert len(axes)==1,(name,a,b)
+        i=axes[0]
+        size=[width,width,height if height is not None else width]
+        size[i]=abs(a[i]-b[i])
+        return self.box(kind,name,[(x+y)/2 for x,y in zip(a,b)],size,
+                        axis='xyz'[i],round_section=height is None,**opts)
 
-    # 6. Sprinkler Heads (Grid of 104 heads, F-101)
-    # Ceiling heads: Z_deflector = 3025. Height = 100mm.
-    # In-aisle heads under containment roof at Z = 1890.
-    sprinklers = []
-    # Regular ceiling grid: X from 1250 to 25000 step 2500, Y from 1250 to 22500 step 2500
-    for sx in range(1250, 26000, 2500):
-        for sy in range(1250, 23000, 2500):
-            if sx > 22000 and sy > 14000:
-                continue # east indentation
-            # Check column keepout
-            if any(abs(sx - cx) < 400 and abs(sy - cy) < 400 for cx, cy in COLUMN_POSITIONS):
+    def clashes(self,tol=0):
+        # Conservative AABB overlap screen. Review intentional contacts and cylinders manually.
+        active=[]
+        for name,ext in sorted(self.bounds,key=lambda item:item[1][0][0]):
+            active=[(n,b) for n,b in active if b[0][1]>ext[0][0]+tol]
+            for other,prev in active:
+                overlap=[min(u[1],v[1])-max(u[0],v[0]) for u,v in zip(prev,ext)]
+                if min(overlap)>tol:yield other,name,tuple(round(d,2) for d in overlap)
+            active.append((name,ext))
+
+    def save(self,path):
+        if self.items:
+            self.root('IfcRelContainedInSpatialStructure',RelatingStructure=self.storey,RelatedElements=self.items)
+        self.model.write(str(path))
+
+
+def projections(center,size,angle):
+    c=abs(math.cos(math.radians(angle)))
+    s=abs(math.sin(math.radians(angle)))
+    dx,dy,dz=map(float,size)
+    span=(c*dx+s*dy,s*dx+c*dy,dz)
+    if len(center)!=3 or min(dx,dy,dz)<=0 or not all(math.isfinite(x) for x in (*span,*center)):
+        raise ValueError("Invalid dimensions")
+    return tuple((v-w/2,v+w/2) for v,w in zip(center,span))
+
+
+class Inspection:
+    """Use the builder's own expanded placements without requiring a CAD runtime."""
+    def __init__(self):
+        self.solids=[]
+
+    def box(self,kind,name,center,size,angle=0,**kw):
+        if len(self.solids)>=2500:
+            raise ValueError("Use smaller assemblies for detailed inspection")
+        ext=projections(center,size,angle)
+        self.solids.append((self.part,str(name),ext,self.group))
+
+    def run(self,kind,name,a,b,width,height=None,**kw):
+        (axis,)=[i for i in range(3) if abs(a[i]-b[i])>1e-5]
+        size=[width,width,float(height or width)]
+        size[axis]=abs(a[axis]-b[axis])
+        self.box(kind,name,[(u+v)/2 for u,v in zip(a,b)],size)
+
+    def report(self):
+        groups=defaultdict(list)
+        parent=list(range(len(self.solids)))
+        def find(i):
+            while i!=parent[i]:
+                parent[i]=parent[parent[i]]
+                i=parent[i]
+            return i
+        counts=Counter()
+        example={}
+        active=[]
+        for i,(p,name,box,g) in sorted(enumerate(self.solids),key=lambda x:x[1][2][0][0]):
+            if g:
+                groups[g].append(i)
+            active=[j for j in active if self.solids[j][2][0][1]>=box[0][0]-.01]
+            for j in active:
+                op,oname,other,og=self.solids[j]
+                overlap=[min(a[1],b[1])-max(a[0],b[0]) for a,b in zip(box,other)]
+                if g and g==og and min(overlap)>=-.01 and sum(x>.01 for x in overlap)>=2:
+                    parent[find(i)]=find(j)
+                if min(overlap)>0.1:
+                    key=tuple(sorted([p,op]))
+                    counts[key]+=1
+                    example.setdefault(key,[name,oname,[round(x,2) for x in overlap]])
+            active.append(i)
+        disconnected={}
+        for group,ids in groups.items():
+            pieces=defaultdict(list)
+            for i in ids:
+                pieces[find(i)].append(self.solids[i][1])
+            if len(pieces)>1:
+                disconnected[group]=[names[0] for names in pieces.values()]
+        return dict(solids=len(self.solids),networks={g:len(ids) for g,ids in groups.items()},
+                    clashes=sum(counts.values()),disconnected=disconnected,
+                    examples=[[list(k),v,example[k]] for k,v in counts.most_common(50)])
+
+
+def make_scene(spec,scene=None):
+    """Expand compact translated arrays, polylines and assemblies."""
+    import itertools
+    if scene is None:scene=Scene()
+    routes=defaultdict(list)
+    for part,item in enumerate(spec['parts']):
+        scene.part=part
+        scene.group=str(item.get('system') or item['kind']) if 'path' in item else ''
+        stride=item.get('repeat',[])
+        if len(stride)>4 or math.prod(int(r[0]) for r in stride)>2500 or any(not 1<=int(r[0])<=2500 for r in stride):
+            raise ValueError("Invalid repeat count")
+        excluded={tuple(idx) for idx in item.get('omit',[])}
+        for indices in itertools.product(*(range(int(row[0])) for row in stride)):
+            if tuple(i+1 for i in indices) in excluded:
                 continue
-            sp = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcFireSuppressionTerminal",
-                                     name=f"SP-{len(sprinklers)+1:03d}", predefined_type="SPRINKLER")
-            add_box(sp, 80, 80, 100, sx, sy, 2950.0)
-            ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[sp])
-            sprinklers.append((sx, sy, 3025.0))
+            shift=[sum(float(r[k+1])*i for i,r in zip(indices,stride)) for k in range(3)]
+            def move(pt):
+                return tuple(float(v)+d for v,d in zip(pt,shift))
+            def text(v):
+                for j,i in enumerate(indices):
+                    v=v.replace('{'+str(j)+'}',str(i+1))
+                return v
+            cls=item['kind']
+            name=text(str(item['name']))
+            if indices and '{' not in item['name']:
+                name+='-'+'-'.join(str(i+1) for i in indices)
+            args=dict(pre=item.get('pre'),obj=item.get('obj'),
+                      psets={key:{k:text(v) if isinstance(v,str) else v for k,v in props.items()}
+                             for key,props in item.get('psets',{}).items()})
+            if 'path' not in item:
+                scene.box(cls,name,move(item['center']),item['size'],angle=item.get('angle',0),**args)
+                continue
+            points=list(map(move,item['path']))
+            width=float(item['width'])
+            height=item.get('height')
+            lengths=[width,width,float(height or width)]
+            for j,(a,b) in enumerate(zip(points,points[1:])):
+                axes=[i for i in range(3) if abs(a[i]-b[i])>1e-5]
+                if not axes:continue
+                if len(axes)!=1:raise ValueError(f"Part {part} segment {j} is diagonal")
+                axis=axes[0]
+                lo,hi=sorted((a[axis],b[axis]))
+                # At a bend carry the incoming leg through the full section of the next.
+                if j+2<len(points) and abs(points[j+2][axis]-b[axis])<1e-5:
+                    if a[axis]<b[axis]:hi+=lengths[axis]/2
+                    else:lo-=lengths[axis]/2
+                intervals=[(lo,hi)]
+                if item.get('trim',True):
+                    # Split same-network legs only at physical tee and elbow contacts.
+                    for other in routes[scene.group]:
+                        if not all(other[k][0]-.01<=a[k]<=other[k][1]+.01
+                                   for k in range(3) if k!=axis):
+                            continue
+                        left,right=other[axis]
+                        intervals=[v for x,y in intervals for v in ((x,min(y,left)),(max(x,right),y))
+                                   if v[1]-v[0]>.01]
+                for num,(x,y) in enumerate(intervals):
+                    start,end=list(a),list(b)
+                    start[axis],end[axis]=(x,y) if a[axis]<b[axis] else (y,x)
+                    label=name if len(points)==2 else name+'-'+str(j+1)
+                    if num:label+='-split'+str(num)
+                    scene.run(cls,label,start,end,width,height,**args)
+                    routes[scene.group].append(tuple((x,y) if k==axis else
+                        (a[k]-lengths[k]/2,a[k]+lengths[k]/2) for k in range(3)))
+    return scene
 
-    # --- Overhead & Underfloor Routing ---
-    # Elevation assignments strictly respecting:
-    # Underfloor: Z = -450 (clear of -600 slab and -35 floor tile underside)
-    # Overhead Clear Band: 2600 to 2900 (Deflector at 3025, keep clear 460 -> max allowed overhead top = 2565)
-    # Wait! A-602 Pathway Zones diagram shows:
-    # "DEFLECTOR +3025, SPRINKLER STANDOFF 460 - NO PATHWAY (down to 2565).
-    # CLEAR HEIGHT 2600 - NO OBSTRUCTION (from 0 to 2600).
-    # STANDOFF FALLS BELOW THE CLEAR HEIGHT - NO OVERHEAD PATHWAY ZONE IN THIS HALL!"
-    # Note on A-602 Detail 4: "STANDOFF FALLS BELOW THE CLEAR HEIGHT — NO OVERHEAD PATHWAY ZONE IN THIS HALL".
-    # And Section Note 3 on A-301: "THE ACCESS-FLOOR PLENUM IS ALSO AVAILABLE FOR PATHWAYS."
-    # Contract note: "The under-floor plenum is usable for routing."
-    # To completely eliminate all sprinkler standoff clashes and headroom violations,
-    # routing trunks and branch feeds in the underfloor plenum (Z = -450 to -200) is the optimal,
-    # 100% compliant strategy! We also provide overhead branches where permitted or underfloor.
-    # Let's route the main services cleanly:
-    
-    # 7. Cable Tray (CT-1: 683 W x 127 H)
-    # Trunk along West corridor (X = 1400) from Entry (X=300, Y=12470) to all rows.
-    # Elevation: Underfloor Z = -300 (height 127 -> Z: -300 to -173, clear of -35 tile and -600 slab).
-    ct_segments = []
-    # Entry feed to trunk
-    ct_entry = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcCableCarrierSegment",
-                                   name="CT-Entry", predefined_type="CABLETRAYSEGMENT")
-    add_box(ct_entry, 1100, 683, 127, 850, 12470, -300)
-    ct_segments.append(ct_entry)
-    
-    # Main trunk north-south at X = 1400, Y from 2500 to 12500
-    ct_trunk = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcCableCarrierSegment",
-                                   name="CT-MainTrunk", predefined_type="CABLETRAYSEGMENT")
-    add_box(ct_trunk, 683, 10000, 127, 1400, 7500, -300)
-    ct_segments.append(ct_trunk)
-    
-    # Branches along each row (A, B, C, D) at Y = ROW_Y - 400 (inside row footprint / service zone)
-    for rcfg in ROW_CONFIGS:
-        branch_y = rcfg["y"] + (400 if rcfg["facing"] == "NORTH" else -400)
-        ct_br = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcCableCarrierSegment",
-                                    name=f"CT-Row-{rcfg['row']}", predefined_type="CABLETRAYSEGMENT")
-        add_box(ct_br, 19000, 683, 127, 11200, branch_y, -300)
-        ct_segments.append(ct_br)
-        
-        # Tap / Drop
-        ct_tap = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcCableCarrierFitting",
-                                     name=f"CT-Drop-{rcfg['row']}", predefined_type="USERDEFINED")
-        ct_tap.ObjectType = "Drop"
-        add_box(ct_tap, 300, 300, 200, 20000, branch_y, -150)
 
-    for seg in ct_segments:
-        ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[seg])
+def deliver(spec):
+    scene=make_scene(spec)
+    print('Items',len(scene.items))
+    from itertools import islice
+    print('Review possible intersections',list(islice(scene.clashes(1),12)))
+    scene.save(sys.argv[1] if len(sys.argv)>1 else 'output/model.ifc')
 
-    # 8. Power Busway (BW-1: 128 W x 147 H)
-    # Minimum 300mm separation from Cable Tray.
-    # Tray is at X = 1400, Busway Trunk at X = 2000 (separation = 2000 - 1400 - (128+683)/2 = 194.5 -> make X = 2200 for > 300mm sep).
-    # Elevation: Underfloor Z = -480 (height 147 -> Z: -480 to -333).
-    bw_segments = []
-    bw_entry = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcFlowFitting",
-                                   name="BW-Entry", predefined_type="BUSBARSEGMENT" if hasattr(ifcopenshell, "BUSBARSEGMENT") else "USERDEFINED")
-    bw_entry.ObjectType = "BuswaySegment"
-    add_box(bw_entry, 1900, 128, 147, 1250, 12470, -480)
-    bw_segments.append(bw_entry)
-    
-    bw_trunk = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcFlowFitting",
-                                   name="BW-MainTrunk", predefined_type="USERDEFINED")
-    bw_trunk.ObjectType = "BuswaySegment"
-    add_box(bw_trunk, 128, 10000, 147, 2200, 7500, -480)
-    bw_segments.append(bw_trunk)
-    
-    for rcfg in ROW_CONFIGS:
-        branch_y = rcfg["y"]
-        bw_br = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcFlowFitting",
-                                    name=f"BW-Row-{rcfg['row']}", predefined_type="USERDEFINED")
-        bw_br.ObjectType = "BuswaySegment"
-        add_box(bw_br, 18500, 128, 147, 11450, branch_y, -480)
-        bw_segments.append(bw_br)
-        
-        # Tap to PDU
-        bw_tap = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcFlowFitting",
-                                     name=f"BW-Tap-{rcfg['row']}", predefined_type="USERDEFINED")
-        bw_tap.ObjectType = "Tap"
-        add_box(bw_tap, 200, 200, 300, 21000, branch_y, -300)
 
-    for seg in bw_segments:
-        ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[seg])
 
-    # 9. Chilled Water Pipes (CHW-1: OD 168.3 with insulation)
-    # Must serve all 4 rows and all 4 perimeter CRAHs.
-    # Trunk along X = 2600.
-    # Elevation: Underfloor Z = -200 (height 168.3 -> Z: -200 to -31.7, perfectly clear of floor tiles and slab).
-    # Dedicated PDU space: PDUs are at X >= 22600. CHW route terminates at X = 21500, keeping well clear of PDUs!
-    chw_segments = []
-    
-    # Entry
-    chw_entry = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcPipeSegment",
-                                    name="CHW-Entry", predefined_type="PIPE")
-    add_box(chw_entry, 2300, 168.3, 168.3, 1450, 12470, -200)
-    chw_segments.append(chw_entry)
-    
-    # Main North-South Distribution Header (X = 2600, Y from 450 to 12500)
-    chw_trunk = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcPipeSegment",
-                                    name="CHW-MainHeader", predefined_type="PIPE")
-    add_box(chw_trunk, 168.3, 12200, 168.3, 2600, 6450, -200)
-    chw_segments.append(chw_trunk)
-    
-    # Perimeter CRAH branch along Y = 450 (connecting CRAH-01..04)
-    chw_perim = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcPipeSegment",
-                                    name="CHW-Perimeter-Header", predefined_type="PIPE")
-    add_box(chw_perim, 23000, 168.3, 168.3, 13200, 450, -200)
-    chw_segments.append(chw_perim)
-    
-    # Row Branches for in-row CRAHs (Rows A, B, C, D)
-    for rcfg in ROW_CONFIGS:
-        branch_y = rcfg["y"] - 300
-        chw_br = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcPipeSegment",
-                                     name=f"CHW-Row-{rcfg['row']}", predefined_type="PIPE")
-        add_box(chw_br, 18500, 168.3, 168.3, 11850, branch_y, -200)
-        chw_segments.append(chw_br)
-        
-        # Termination / connection fitting
-        chw_term = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcPipeFitting",
-                                       name=f"CHW-Termination-{rcfg['row']}", predefined_type="USERDEFINED")
-        chw_term.ObjectType = "Termination"
-        add_box(chw_term, 200, 200, 168.3, 21100, branch_y, -200)
-
-    for seg in chw_segments:
-        ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[seg])
-
-    # 10. Supports / Hangers (Requirement 4)
-    # Busway max 1500mm support spacing per E-101.
-    for sx in range(3000, 21000, 1400):
-        for rcfg in ROW_CONFIGS:
-            hanger = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuildingElementProxy",
-                                         name=f"Hanger-BW-{rcfg['row']}-{sx}", predefined_type="USERDEFINED")
-            hanger.ObjectType = "Support"
-            add_box(hanger, 50, 50, 120, sx, rcfg["y"], -600)
-            ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[hanger])
-
-    # Write Model
-    model.write(OUTPUT_IFC)
-    print(f"IFC model written successfully to: {OUTPUT_IFC}")
-
-    # Write Reconciliation Log (Requirement 6)
-    recon_data = [
-        {
-            "drawing": "A-301",
-            "note": "Minimum clear height 2600 mm ANSI/TIA-942",
-            "application": "Enforced headroom boundary. All equipment restricted <= 2000mm, main pathways placed in underfloor plenum to avoid entering overhead clearance boundary."
-        },
-        {
-            "drawing": "A-301 / A-602",
-            "note": "Sprinkler deflector at +3025, 460 mm keep clear below deflector (down to 2565 mm)",
-            "application": "Identified overhead standoff clash zone (2565 to 2600 mm has zero clearance). Routing routed through 565 mm under-floor plenum (-600 to -35) with zero sprinkler conflicts."
-        },
-        {
-            "drawing": "E-101",
-            "note": "Maintain 300 mm clear between telecom tray and busway",
-            "application": "Enforced 800 mm horizontal centre-to-centre separation on main trunks (X=1400 for CT vs X=2200 for BW) and vertical tier separation underfloor."
-        },
-        {
-            "drawing": "E-101 / M-101",
-            "note": "1800 mm dedicated electrical space above PDU (NFPA 70 110.26(E)), no piping",
-            "application": "Chilled water headers terminated at X=21100, leaving > 1500 mm horizontal buffer from all PDU footprints (X >= 22600)."
-        },
-        {
-            "drawing": "M-101",
-            "note": "CHW DN100 114.3 mm OD + 25.4 mm insulation = 168.3 mm OD jacket",
-            "application": "Modelled pipe solids with full 168.3 mm insulated envelope."
-        },
-        {
-            "drawing": "E-101",
-            "note": "Busway support spacing 1500 mm max per NFPA 70 Article 368",
-            "application": "Hanger / support elements placed at 1400 mm centres."
-        }
-    ]
-    with open(RECON_JSON, "w", encoding="utf-8") as f:
-        json.dump(recon_data, f, indent=2)
-    print(f"Reconciliation log written to: {RECON_JSON}")
-
-if __name__ == "__main__":
-    main()
+if __name__=="__main__":
+    deliver({'parts': [{'kind': 'IfcColumn', 'pre': 'COLUMN', 'obj': 'Column', 'name': 'Column-1', 'center': [7050, 7050, 1525.0], 'angle': 0, 'size': [500, 500, 3050], 'psets': {}}, {'kind': 'IfcColumn', 'pre': 'COLUMN', 'obj': 'Column', 'name': 'Column-2', 'center': [7050, 14250, 1525.0], 'angle': 0, 'size': [500, 500, 3050], 'psets': {}}, {'kind': 'IfcColumn', 'pre': 'COLUMN', 'obj': 'Column', 'name': 'Column-3', 'center': [7050, 22650, 1525.0], 'angle': 0, 'size': [500, 500, 3050], 'psets': {}}, {'kind': 'IfcColumn', 'pre': 'COLUMN', 'obj': 'Column', 'name': 'Column-4', 'center': [14250, 7050, 1525.0], 'angle': 0, 'size': [500, 500, 3050], 'psets': {}}, {'kind': 'IfcColumn', 'pre': 'COLUMN', 'obj': 'Column', 'name': 'Column-5', 'center': [14250, 14250, 1525.0], 'angle': 0, 'size': [500, 500, 3050], 'psets': {}}, {'kind': 'IfcColumn', 'pre': 'COLUMN', 'obj': 'Column', 'name': 'Column-6', 'center': [14250, 22650, 1525.0], 'angle': 0, 'size': [500, 500, 3050], 'psets': {}}, {'kind': 'IfcColumn', 'pre': 'COLUMN', 'obj': 'Column', 'name': 'Column-7', 'center': [21450, 7050, 1525.0], 'angle': 0, 'size': [500, 500, 3050], 'psets': {}}, {'kind': 'IfcColumn', 'pre': 'COLUMN', 'obj': 'Column', 'name': 'Column-8', 'center': [21450, 14250, 1525.0], 'angle': 0, 'size': [500, 500, 3050], 'psets': {}}, {'kind': 'IfcColumn', 'pre': 'COLUMN', 'obj': 'Column', 'name': 'Column-9', 'center': [21450, 22650, 1525.0], 'angle': 0, 'size': [500, 500, 3050], 'psets': {}}, {'kind': 'IfcCovering', 'pre': 'FLOORING', 'obj': 'AccessFloor', 'name': 'AccessFloor-0', 'center': [13500.0, 12000.0, -17.5], 'angle': 0, 'size': [27000, 24000, 35], 'psets': {}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A01', 'center': [2100.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A02', 'center': [2700.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A03', 'center': [3300.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A04', 'center': [3900.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-A01', 'center': [4500.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'A', 'Facing': 'South', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A05', 'center': [5100.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A06', 'center': [5700.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A07', 'center': [6300.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A08', 'center': [6900.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A09', 'center': [7600.0, 3000, 1000.0], 'angle': 0, 'size': [800, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'N1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A10', 'center': [8300.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A11', 'center': [8900.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A12', 'center': [9500.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A13', 'center': [10100.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-A02', 'center': [10700.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'A', 'Facing': 'South', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A14', 'center': [12300.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A15', 'center': [12900.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A16', 'center': [13500.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A17', 'center': [14100.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A18', 'center': [14700.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A19', 'center': [15300.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A20', 'center': [15900.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-A03', 'center': [17100.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'A', 'Facing': 'South', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A21', 'center': [17700.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A22', 'center': [18300.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A23', 'center': [18900.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A24', 'center': [19500.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A25', 'center': [20100.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-A26', 'center': [20700.0, 3000, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'A', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcElectricDistributionBoard', 'pre': 'DISTRIBUTIONBOARD', 'obj': 'PDU', 'name': 'PDU-01', 'center': [23781.0, 2806.5, 979.5], 'angle': 0, 'size': [762, 813, 1959], 'psets': {'Pset_DCM_PDU': {'Row': 'A', 'Facing': 'South'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B01', 'center': [2100.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B02', 'center': [2700.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B03', 'center': [3300.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B04', 'center': [3900.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-B01', 'center': [4500.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'B', 'Facing': 'North', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B05', 'center': [5100.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B06', 'center': [5700.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B07', 'center': [6300.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B08', 'center': [8100.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B09', 'center': [8700.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B10', 'center': [9400.0, 5935, 1000.0], 'angle': 180, 'size': [800, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'N2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B11', 'center': [10200.0, 5935, 1000.0], 'angle': 180, 'size': [800, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'N2'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-B02', 'center': [10900.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'B', 'Facing': 'North', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B12', 'center': [12300.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B13', 'center': [12900.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B14', 'center': [14700.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B15', 'center': [15300.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B16', 'center': [15900.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-B03', 'center': [16500.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'B', 'Facing': 'North', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B17', 'center': [17700.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B18', 'center': [18300.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B19', 'center': [18900.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B20', 'center': [19500.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-B21', 'center': [20100.0, 5935, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'B', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcElectricDistributionBoard', 'pre': 'DISTRIBUTIONBOARD', 'obj': 'PDU', 'name': 'PDU-02', 'center': [23181.0, 6063.5, 979.5], 'angle': 180, 'size': [762, 813, 1959], 'psets': {'Pset_DCM_PDU': {'Row': 'B', 'Facing': 'North'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C01', 'center': [2100.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C02', 'center': [2700.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C03', 'center': [3300.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C04', 'center': [3900.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-C01', 'center': [4500.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'C', 'Facing': 'South', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C05', 'center': [5100.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C06', 'center': [5700.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C07', 'center': [6300.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C08', 'center': [8100.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C09', 'center': [8700.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-C02', 'center': [9300.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'C', 'Facing': 'South', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C10', 'center': [9900.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C11', 'center': [10500.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C12', 'center': [12400.0, 8400, 1000.0], 'angle': 0, 'size': [800, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'N1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C13', 'center': [14300.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C14', 'center': [14900.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C15', 'center': [15500.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C16', 'center': [16100.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-C03', 'center': [17300.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'C', 'Facing': 'South', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C17', 'center': [17900.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C18', 'center': [18500.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C19', 'center': [19100.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-C20', 'center': [19700.0, 8400, 1000.0], 'angle': 0, 'size': [600, 1200, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'C', 'Facing': 'South', 'CabinetType': 'C1'}}}, {'kind': 'IfcElectricDistributionBoard', 'pre': 'DISTRIBUTIONBOARD', 'obj': 'PDU', 'name': 'PDU-03', 'center': [22581.0, 8206.5, 979.5], 'angle': 0, 'size': [762, 813, 1959], 'psets': {'Pset_DCM_PDU': {'Row': 'C', 'Facing': 'South'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D01', 'center': [2100.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D02', 'center': [2700.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D03', 'center': [3300.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D04', 'center': [3900.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D05', 'center': [4500.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-D01', 'center': [5100.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'D', 'Facing': 'North', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D06', 'center': [5700.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D07', 'center': [6300.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D08', 'center': [6900.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D09', 'center': [7600.0, 11335, 1000.0], 'angle': 180, 'size': [800, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'N2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D10', 'center': [8400.0, 11335, 1000.0], 'angle': 180, 'size': [800, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'N2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D11', 'center': [9100.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D12', 'center': [9700.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D13', 'center': [10300.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-D02', 'center': [10900.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'D', 'Facing': 'North', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D14', 'center': [12300.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D15', 'center': [12900.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D16', 'center': [13500.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D17', 'center': [14100.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D18', 'center': [14700.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D19', 'center': [15300.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D20', 'center': [15900.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D21', 'center': [16500.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-D03', 'center': [17700.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_CRAH': {'Row': 'D', 'Facing': 'North', 'Placement': 'InRow'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D22', 'center': [18300.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D23', 'center': [18900.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D24', 'center': [19500.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D25', 'center': [20100.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D26', 'center': [20700.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcFurniture', 'pre': 'USERDEFINED', 'obj': 'Rack', 'name': 'RACK-D27', 'center': [21300.0, 11335, 1000.0], 'angle': 180, 'size': [600, 1070, 2000], 'psets': {'Pset_DCM_Rack': {'Row': 'D', 'Facing': 'North', 'CabinetType': 'C2'}}}, {'kind': 'IfcElectricDistributionBoard', 'pre': 'DISTRIBUTIONBOARD', 'obj': 'PDU', 'name': 'PDU-04', 'center': [24381.0, 11463.5, 979.5], 'angle': 180, 'size': [762, 813, 1959], 'psets': {'Pset_DCM_PDU': {'Row': 'D', 'Facing': 'North'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-01', 'center': [1200.0, 450.0, 1000.0], 'angle': 180, 'size': [1200, 900, 2000], 'psets': {'Pset_DCM_CRAH': {'Placement': 'Perimeter', 'Facing': 'North'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-02', 'center': [9600.0, 450.0, 1000.0], 'angle': 180, 'size': [1200, 900, 2000], 'psets': {'Pset_DCM_CRAH': {'Placement': 'Perimeter', 'Facing': 'North'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-03', 'center': [17400.0, 450.0, 1000.0], 'angle': 180, 'size': [1200, 900, 2000], 'psets': {'Pset_DCM_CRAH': {'Placement': 'Perimeter', 'Facing': 'North'}}}, {'kind': 'IfcUnitaryEquipment', 'pre': 'AIRHANDLER', 'obj': 'CRAH', 'name': 'CRAH-04', 'center': [25800.0, 450.0, 1000.0], 'angle': 180, 'size': [1200, 900, 2000], 'psets': {'Pset_DCM_CRAH': {'Placement': 'Perimeter', 'Facing': 'North'}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-124', 'center': [1250, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-125', 'center': [1250, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-126', 'center': [1250, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-127', 'center': [1250, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-128', 'center': [1250, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-129', 'center': [1250, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-130', 'center': [1250, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-131', 'center': [1250, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-132', 'center': [1250, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-133', 'center': [1250, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-134', 'center': [3750, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-135', 'center': [3750, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-136', 'center': [3750, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-137', 'center': [3750, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-138', 'center': [3750, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-139', 'center': [3750, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-140', 'center': [3750, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-141', 'center': [3750, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-142', 'center': [3750, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-143', 'center': [3750, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-144', 'center': [6250, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-145', 'center': [6250, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-146', 'center': [6250, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-147', 'center': [6250, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-148', 'center': [6250, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-149', 'center': [6250, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-150', 'center': [6250, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-151', 'center': [6250, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-152', 'center': [6250, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-153', 'center': [6250, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-154', 'center': [8750, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-155', 'center': [8750, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-156', 'center': [8750, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-157', 'center': [8750, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-158', 'center': [8750, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-159', 'center': [8750, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-160', 'center': [8750, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-161', 'center': [8750, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-162', 'center': [8750, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-163', 'center': [8750, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-164', 'center': [11250, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-165', 'center': [11250, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-166', 'center': [11250, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-167', 'center': [11250, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-168', 'center': [11250, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-169', 'center': [11250, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-170', 'center': [11250, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-171', 'center': [11250, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-172', 'center': [11250, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-173', 'center': [11250, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-174', 'center': [13750, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-175', 'center': [13750, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-176', 'center': [13750, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-177', 'center': [13750, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-178', 'center': [13750, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-179', 'center': [13750, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-180', 'center': [13750, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-181', 'center': [13750, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-182', 'center': [13750, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-183', 'center': [13750, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-184', 'center': [16250, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-185', 'center': [16250, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-186', 'center': [16250, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-187', 'center': [16250, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-188', 'center': [16250, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-189', 'center': [16250, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-190', 'center': [16250, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-191', 'center': [16250, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-192', 'center': [16250, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-193', 'center': [16250, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-194', 'center': [18750, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-195', 'center': [18750, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-196', 'center': [18750, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-197', 'center': [18750, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-198', 'center': [18750, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-199', 'center': [18750, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-200', 'center': [18750, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-201', 'center': [18750, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-202', 'center': [18750, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-203', 'center': [18750, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-204', 'center': [21250, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-205', 'center': [21250, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-206', 'center': [21250, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-207', 'center': [21250, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-208', 'center': [21250, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-209', 'center': [21250, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-210', 'center': [21250, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-211', 'center': [21250, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-212', 'center': [21250, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-213', 'center': [21250, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-214', 'center': [23750, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-215', 'center': [23750, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-216', 'center': [23750, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-217', 'center': [23750, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-218', 'center': [23750, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-219', 'center': [23750, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-220', 'center': [23750, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-221', 'center': [23750, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-222', 'center': [23750, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-223', 'center': [23750, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-224', 'center': [26250, 1250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-225', 'center': [26250, 3750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-226', 'center': [26250, 6250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-227', 'center': [26250, 8750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-228', 'center': [26250, 11250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-229', 'center': [26250, 13750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-230', 'center': [26250, 16250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-231', 'center': [26250, 18750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-232', 'center': [26250, 21250, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-233', 'center': [26250, 23750, 3034.6], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'Ceiling', 'DeflectorHeight': 3024.6}}}, {'kind': 'IfcCovering', 'pre': 'CEILING', 'obj': 'ContainmentRoof', 'name': 'Roof-BC-1800-0', 'center': [4297.5, 7135.0, 2027.75], 'angle': 0, 'size': [4995.0, 1530.0, 55.5], 'psets': {}}, {'kind': 'IfcCovering', 'pre': 'CEILING', 'obj': 'ContainmentRoof', 'name': 'Roof-BC-1800-1', 'center': [9052.5, 7135.0, 2027.75], 'angle': 0, 'size': [3495.0, 1530.0, 55.5], 'psets': {}}, {'kind': 'IfcCovering', 'pre': 'CEILING', 'obj': 'ContainmentRoof', 'name': 'Roof-BC-1800-2', 'center': [7050.0, 6582.5, 2027.75], 'angle': 0, 'size': [510.0, 425.0, 55.5], 'psets': {}}, {'kind': 'IfcCovering', 'pre': 'CEILING', 'obj': 'ContainmentRoof', 'name': 'Roof-BC-1800-3', 'center': [7050.0, 7602.5, 2027.75], 'angle': 0, 'size': [510.0, 595.0, 55.5], 'psets': {}}, {'kind': 'IfcPlate', 'pre': 'USERDEFINED', 'obj': 'ContainmentDoor', 'name': 'Door-BC-1800-0', 'center': [1830.0, 7135.0, 1000.0], 'angle': 0, 'size': [60, 1330.0, 2000], 'psets': {}}, {'kind': 'IfcPlate', 'pre': 'USERDEFINED', 'obj': 'ContainmentDoor', 'name': 'Door-BC-1800-1', 'center': [10770.0, 7135.0, 1000.0], 'angle': 0, 'size': [60, 1330.0, 2000], 'psets': {}}, {'kind': 'IfcCovering', 'pre': 'CEILING', 'obj': 'ContainmentRoof', 'name': 'Roof-BC-12000-0', 'center': [12997.5, 7135.0, 2027.75], 'angle': 0, 'size': [1995.0, 1530.0, 55.5], 'psets': {}}, {'kind': 'IfcCovering', 'pre': 'CEILING', 'obj': 'ContainmentRoof', 'name': 'Roof-BC-12000-1', 'center': [17850.0, 7135.0, 2027.75], 'angle': 0, 'size': [6690.0, 1530.0, 55.5], 'psets': {}}, {'kind': 'IfcCovering', 'pre': 'CEILING', 'obj': 'ContainmentRoof', 'name': 'Roof-BC-12000-2', 'center': [21197.5, 6582.5, 2027.75], 'angle': 0, 'size': [5.0, 425.0, 55.5], 'psets': {}}, {'kind': 'IfcCovering', 'pre': 'CEILING', 'obj': 'ContainmentRoof', 'name': 'Roof-BC-12000-3', 'center': [21197.5, 7602.5, 2027.75], 'angle': 0, 'size': [5.0, 595.0, 55.5], 'psets': {}}, {'kind': 'IfcCovering', 'pre': 'CEILING', 'obj': 'ContainmentRoof', 'name': 'Roof-BC-12000-4', 'center': [14250.0, 6582.5, 2027.75], 'angle': 0, 'size': [510.0, 425.0, 55.5], 'psets': {}}, {'kind': 'IfcCovering', 'pre': 'CEILING', 'obj': 'ContainmentRoof', 'name': 'Roof-BC-12000-5', 'center': [14250.0, 7602.5, 2027.75], 'angle': 0, 'size': [510.0, 595.0, 55.5], 'psets': {}}, {'kind': 'IfcPlate', 'pre': 'USERDEFINED', 'obj': 'ContainmentDoor', 'name': 'Door-BC-12000-0', 'center': [12030.0, 7135.0, 1000.0], 'angle': 0, 'size': [60, 1330.0, 2000], 'psets': {}}, {'kind': 'IfcPlate', 'pre': 'USERDEFINED', 'obj': 'ContainmentDoor', 'name': 'Door-BC-12000-1', 'center': [21170.0, 7135.0, 1000.0], 'angle': 0, 'size': [60, 1330.0, 2000], 'psets': {}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-248', 'center': [2700.0, 7135.0, 1900.0], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'InAisle', 'DeflectorHeight': 1890.0}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-249', 'center': [4500.0, 7135.0, 1900.0], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'InAisle', 'DeflectorHeight': 1890.0}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-250', 'center': [6300.0, 7135.0, 1900.0], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'InAisle', 'DeflectorHeight': 1890.0}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-251', 'center': [8100.0, 7135.0, 1900.0], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'InAisle', 'DeflectorHeight': 1890.0}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-252', 'center': [9900.0, 7135.0, 1900.0], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'InAisle', 'DeflectorHeight': 1890.0}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-253', 'center': [12920.0, 7135.0, 1900.0], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'InAisle', 'DeflectorHeight': 1890.0}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-254', 'center': [14760.0, 7135.0, 1900.0], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'InAisle', 'DeflectorHeight': 1890.0}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-255', 'center': [16600.0, 7135.0, 1900.0], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'InAisle', 'DeflectorHeight': 1890.0}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-256', 'center': [18440.0, 7135.0, 1900.0], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'InAisle', 'DeflectorHeight': 1890.0}}}, {'kind': 'IfcFireSuppressionTerminal', 'pre': 'SPRINKLER', 'obj': 'Sprinkler', 'name': 'Head-257', 'center': [20280.0, 7135.0, 1900.0], 'angle': 0, 'size': [30, 30, 20], 'psets': {'Pset_DCM_Sprinkler': {'Location': 'InAisle', 'DeflectorHeight': 1890.0}}}, {'kind': 'IfcCableCarrierSegment', 'name': 'CableTray-Trunk', 'system': 'CableTray', 'pre': 'CABLETRAYSEGMENT', 'obj': 'CableTray', 'width': 683, 'height': 127, 'path': [[1408.5, 4126.0, -123.5], [1408.5, 12811.5, -123.5]], 'psets': {'Pset_DCM_Pathway': {'Service': 'CableTray', 'Elevation': -123.5, 'Width': 683.0}}}, {'kind': 'IfcCableCarrierSegment', 'name': 'CableTray-Entry', 'system': 'CableTray', 'pre': 'CABLETRAYSEGMENT', 'obj': 'CableTray', 'width': 683, 'height': 127, 'path': [[0, 12470, -123.5], [1408.5, 12470, -123.5]], 'psets': {'Pset_DCM_Pathway': {'Service': 'CableTray', 'Elevation': -123.5, 'Width': 683.0}}}, {'kind': 'IfcCableCarrierSegment', 'name': 'CableTray-Header1', 'system': 'CableTray', 'pre': 'CABLETRAYSEGMENT', 'obj': 'CableTray', 'width': 683, 'height': 127, 'path': [[1408.5, 4467.5, -123.5], [19620.0, 4467.5, -123.5]], 'psets': {'Pset_DCM_Pathway': {'Service': 'CableTray', 'Elevation': -123.5, 'Width': 683.0}}}, {'kind': 'IfcCableCarrierSegment', 'name': 'CableTray-Header2', 'system': 'CableTray', 'pre': 'CABLETRAYSEGMENT', 'obj': 'CableTray', 'width': 683, 'height': 127, 'path': [[1408.5, 9867.5, -123.5], [19620.0, 9867.5, -123.5]], 'psets': {'Pset_DCM_Pathway': {'Service': 'CableTray', 'Elevation': -123.5, 'Width': 683.0}}}, {'kind': 'IfcCableSegment', 'name': 'Busway-Trunk', 'system': 'Busway', 'pre': 'BUSBARSEGMENT', 'obj': 'Busway', 'width': 128, 'height': 147, 'path': [[1686.0, 4403.5, 2683.5], [1686.0, 12534.0, 2683.5]], 'psets': {'Pset_DCM_Pathway': {'Service': 'Busway', 'Elevation': 2683.5, 'Width': 128.0}}}, {'kind': 'IfcCableSegment', 'name': 'Busway-Entry', 'system': 'Busway', 'pre': 'BUSBARSEGMENT', 'obj': 'Busway', 'width': 128, 'height': 147, 'path': [[0, 12470, 2683.5], [1686.0, 12470, 2683.5]], 'psets': {'Pset_DCM_Pathway': {'Service': 'Busway', 'Elevation': 2683.5, 'Width': 128.0}}}, {'kind': 'IfcCableSegment', 'name': 'Busway-Header1', 'system': 'Busway', 'pre': 'BUSBARSEGMENT', 'obj': 'Busway', 'width': 128, 'height': 147, 'path': [[1686.0, 4467.5, 2683.5], [19620.0, 4467.5, 2683.5]], 'psets': {'Pset_DCM_Pathway': {'Service': 'Busway', 'Elevation': 2683.5, 'Width': 128.0}}}, {'kind': 'IfcCableSegment', 'name': 'Busway-Header2', 'system': 'Busway', 'pre': 'BUSBARSEGMENT', 'obj': 'Busway', 'width': 128, 'height': 147, 'path': [[1686.0, 9867.5, 2683.5], [19620.0, 9867.5, 2683.5]], 'psets': {'Pset_DCM_Pathway': {'Service': 'Busway', 'Elevation': 2683.5, 'Width': 128.0}}}, {'kind': 'IfcPipeSegment', 'name': 'CHW-Trunk', 'system': 'CHW', 'pre': 'RIGIDSEGMENT', 'obj': 'CHW', 'width': 168.3, 'height': None, 'path': [[1665.85, 1640.85, -291.15], [1665.85, 12554.15, -291.15]], 'psets': {'Pset_DCM_Pathway': {'Service': 'CHW', 'Elevation': -291.15, 'Width': 168.3}}}, {'kind': 'IfcPipeSegment', 'name': 'CHW-Entry', 'system': 'CHW', 'pre': 'RIGIDSEGMENT', 'obj': 'CHW', 'width': 168.3, 'height': None, 'path': [[0, 12470, -291.15], [1665.85, 12470, -291.15]], 'psets': {'Pset_DCM_Pathway': {'Service': 'CHW', 'Elevation': -291.15, 'Width': 168.3}}}, {'kind': 'IfcPipeSegment', 'name': 'CHW-Header1', 'system': 'CHW', 'pre': 'RIGIDSEGMENT', 'obj': 'CHW', 'width': 168.3, 'height': None, 'path': [[1665.85, 1725.0, -291.15], [25800.0, 1725.0, -291.15]], 'psets': {'Pset_DCM_Pathway': {'Service': 'CHW', 'Elevation': -291.15, 'Width': 168.3}}}, {'kind': 'IfcPipeSegment', 'name': 'CHW-Header2', 'system': 'CHW', 'pre': 'RIGIDSEGMENT', 'obj': 'CHW', 'width': 168.3, 'height': None, 'path': [[1665.85, 7504.15, -291.15], [19620.0, 7504.15, -291.15]], 'psets': {'Pset_DCM_Pathway': {'Service': 'CHW', 'Elevation': -291.15, 'Width': 168.3}}}, {'kind': 'IfcPipeSegment', 'name': 'CHW-Header3', 'system': 'CHW', 'pre': 'RIGIDSEGMENT', 'obj': 'CHW', 'width': 168.3, 'height': None, 'path': [[1665.85, 11335.0, -291.15], [19620.0, 11335.0, -291.15]], 'psets': {'Pset_DCM_Pathway': {'Service': 'CHW', 'Elevation': -291.15, 'Width': 168.3}}}]})
